@@ -1,0 +1,35 @@
+{
+  "name": "doodlewood",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:server": "node --watch src/server.ts",
+    "dev:client": "vite",
+    "build": "tsc -p tsconfig.server.json && tsc -p tsconfig.app.json && vite build",
+    "start": "node dist/server.js",
+    "typecheck": "tsc -p tsconfig.server.json && tsc -p tsconfig.app.json",
+    "test": "npm run build && node --test tests/guess.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.15.30",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "^9.2.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

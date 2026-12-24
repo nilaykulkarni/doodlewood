@@ -1,0 +1,504 @@
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
+import { socket } from "./socket";
+import type { ChatMessage, JoinResponse, NewGameSettings, RoomState, Stroke } from "./types";
+
+const WIDTH = 800;
+const HEIGHT = 560;
+type Dialog = "new" | "join" | "exit" | null;
+type IconName = "film" | "crown" | "clock" | "users" | "message" | "trophy" | "link" | "send" | "palette" | "eraser" | "play";
+const DEFAULT_SETTINGS: NewGameSettings = { drawSeconds: 120, maxPlayers: 8, rounds: 3 };
+
+const ICONS: Record<IconName, ReactNode> = {
+  film: <><rect height="14" rx="2" width="20" x="2" y="5" /><path d="M2 10h20M7 5l3 5m3-5 3 5m-9 4 3 5m3-5 3 5" /></>,
+  crown: <><path d="m3 8 5 4 4-7 4 7 5-4-2 11H5L3 8Z" /><path d="M5 22h14" /></>,
+  clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+  users: <><path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="10" cy="7" r="4" /><path d="M20 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  message: <><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z" /></>,
+  trophy: <><path d="M8 21h8m-4-4v4m-6-18h12v5a6 6 0 0 1-12 0V3Z" /><path d="M6 5H3v2a4 4 0 0 0 4 4m11-6h3v2a4 4 0 0 1-4 4" /></>,
+  link: <><path d="M10 13a5 5 0 0 0 7.07 0l3-3A5 5 0 0 0 13 2.93l-1.72 1.72" /><path d="M14 11a5 5 0 0 0-7.07 0l-3 3A5 5 0 0 0 11 21.07l1.72-1.72" /></>,
+  send: <><path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" /></>,
+  palette: <><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1.4-3.4 2 2 0 0 1 1.4-3.4H18a3 3 0 0 0 3-3c0-4.4-4-8.2-9-8.2Z" /><circle cx="7.5" cy="10" r=".8" /><circle cx="11" cy="7" r=".8" /><circle cx="16" cy="8" r=".8" /></>,
+  eraser: <><path d="m7 21 10-10-6-6L1 15l6 6Zm0 0h14M15 7l4 4" /></>,
+  play: <><path d="m8 5 12 7-12 7V5Z" /></>,
+};
+
+function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
+  return (
+    <svg aria-hidden="true" className="icon" fill="none" height={size} stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width={size}>
+      {ICONS[name]}
+    </svg>
+  );
+}
+
+function drawStroke(context: CanvasRenderingContext2D, stroke: Stroke): void {
+  context.strokeStyle = stroke.c;
+  context.lineWidth = stroke.w;
+  context.lineCap = "round";
+  context.beginPath();
+  context.moveTo(stroke.p[0], stroke.p[1]);
+  context.lineTo(stroke.p[2], stroke.p[3]);
+  context.stroke();
+}
+
+function App() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
+  const lastPoint = useRef<[number, number] | null>(null);
+  const [dialog, setDialog] = useState<Dialog>(() =>
+    new URLSearchParams(window.location.search).has("room") ? "join" : null);
+  const [name, setName] = useState("");
+  const [roomCode, setRoomCode] = useState(() => new URLSearchParams(window.location.search).get("room") ?? "");
+  const [settings, setSettings] = useState<NewGameSettings>(DEFAULT_SETTINGS);
+  const [joined, setJoined] = useState(false);
+  const [joining, setJoining] = useState(false);
+  const [error, setError] = useState("");
+  const [playerId, setPlayerId] = useState("");
+  const [state, setState] = useState<RoomState | null>(null);
+  const [secret, setSecret] = useState("");
+  const [choices, setChoices] = useState<string[]>([]);
+  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [chat, setChat] = useState<ChatMessage[]>([]);
+  const [colour, setColour] = useState("#000000");
+  const [brushSize, setBrushSize] = useState(5);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [endsAt, setEndsAt] = useState(0);
+
+  useEffect(() => {
+    const onState = (nextState: RoomState) => {
+      setState(nextState);
+      setSecondsLeft(nextState.ends);
+      setEndsAt(Date.now() + nextState.ends * 1000);
+      if (nextState.phase !== "draw") setSecret("");
+      if (nextState.phase !== "pick") setChoices([]);
+    };
+    const onStroke = (stroke: Stroke) => setStrokes(current => [...current, stroke]);
+    const onClear = () => setStrokes([]);
+    const onWord = (word: string) => setSecret(word);
+    const onChoices = (nextChoices: string[]) => setChoices(nextChoices);
+    const onChat = (message: ChatMessage) => setChat(current => [...current.slice(-99), message]);
+
+    socket.on("state", onState);
+    socket.on("stroke", onStroke);
+    socket.on("clear", onClear);
+    socket.on("word", onWord);
+    socket.on("choices", onChoices);
+    socket.on("chat", onChat);
+    return () => {
+      socket.off("state", onState);
+      socket.off("stroke", onStroke);
+      socket.off("clear", onClear);
+      socket.off("word", onWord);
+      socket.off("choices", onChoices);
+      socket.off("chat", onChat);
+    };
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
+    const pixelRatio = window.devicePixelRatio || 1;
+    canvas.width = WIDTH * pixelRatio;
+    canvas.height = HEIGHT * pixelRatio;
+    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    strokes.forEach(stroke => drawStroke(context, stroke));
+  }, [strokes]);
+
+  useEffect(() => {
+    const log = logRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [chat]);
+
+  useEffect(() => {
+    if (!joined) return;
+    const onPopState = () => {
+      setDialog("exit");
+      window.history.pushState({ gameGuard: true }, "", window.location.href);
+    };
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.history.pushState({ gameGuard: true }, "", window.location.href);
+    window.addEventListener("popstate", onPopState);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [joined]);
+
+  useEffect(() => {
+    if (!state || state.phase === "lobby") return;
+    const timer = window.setInterval(() => {
+      setSecondsLeft(Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [state?.phase, endsAt]);
+
+  const currentState = state;
+  const myPlayer = currentState?.players.find(player => player.id === playerId);
+  const isDrawer = currentState?.drawer === playerId && currentState.phase === "draw";
+  const canStart = currentState?.phase === "lobby" &&
+    currentState.host === playerId && currentState.players.length >= 2;
+  const guessLocked = !currentState || currentState.phase !== "draw" ||
+    currentState.drawer === playerId || Boolean(myPlayer?.guessed);
+  const displayedWord = isDrawer ? secret : currentState?.mask ?? "";
+  const leaderName = currentState?.players.find(player => player.id === currentState.host)?.name;
+
+  function joinGame(code: string | null, newSettings?: NewGameSettings): void {
+    if (joining) return;
+    setJoining(true);
+    setError("");
+    if (!socket.connected) socket.connect();
+    socket.emit("join", { name, code, settings: newSettings }, (response: JoinResponse) => {
+      setJoining(false);
+      if (response.error || !response.code) {
+        setError(response.error ?? "Could not join the room.");
+        return;
+      }
+      setPlayerId(socket.id ?? "");
+      setJoined(true);
+      window.history.replaceState(null, "", `?room=${encodeURIComponent(response.code)}`);
+      setDialog(null);
+      setStrokes(response.strokes ?? []);
+      if (response.state) {
+        setState(response.state);
+        setSecondsLeft(response.state.ends);
+        setEndsAt(Date.now() + response.state.ends * 1000);
+      }
+    });
+  }
+
+  function exitGame(): void {
+    socket.disconnect();
+    setJoined(false);
+    setDialog(null);
+    setState(null);
+    setPlayerId("");
+    setStrokes([]);
+    setChat([]);
+    setSecret("");
+    setChoices([]);
+    setRoomCode("");
+    window.history.replaceState(null, "", window.location.pathname);
+  }
+
+  function submitGuess(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    const input = event.currentTarget.elements.namedItem("guess");
+    if (!(input instanceof HTMLInputElement) || !input.value.trim()) return;
+    socket.emit("guess", input.value);
+    input.value = "";
+  }
+
+  async function copyInvite(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setError("Invite link copied.");
+    } catch (clipboardError) {
+      console.error("Could not copy invite link.", clipboardError);
+      setError("Could not copy the invite link. Copy the page URL from your browser.");
+    }
+  }
+
+  function pointFromEvent(event: PointerEvent<HTMLCanvasElement>): [number, number] {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(WIDTH, (event.clientX - bounds.left) * WIDTH / bounds.width)),
+      Math.max(0, Math.min(HEIGHT, (event.clientY - bounds.top) * HEIGHT / bounds.height)),
+    ];
+  }
+
+  function startStroke(event: PointerEvent<HTMLCanvasElement>): void {
+    if (!isDrawer) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    lastPoint.current = pointFromEvent(event);
+  }
+
+  function continueStroke(event: PointerEvent<HTMLCanvasElement>): void {
+    const previous = lastPoint.current;
+    if (!previous || !isDrawer) return;
+    const next = pointFromEvent(event);
+    const stroke: Stroke = {
+      p: [previous[0], previous[1], next[0], next[1]],
+      c: colour,
+      w: brushSize,
+    };
+    const context = canvasRef.current?.getContext("2d");
+    if (context) drawStroke(context, stroke);
+    socket.emit("stroke", stroke);
+    setStrokes(current => [...current, stroke]);
+    lastPoint.current = next;
+  }
+
+  function clearStroke(): void {
+    setStrokes([]);
+    socket.emit("clear");
+  }
+
+  function renderStatus(): string {
+    if (!currentState || currentState.phase === "lobby") {
+      return "Waiting for the leader to start · 2 or more players";
+    }
+
+    if (currentState.phase === "pick") {
+      return currentState.drawer === playerId ? "Choose a film to draw" : "The drawer is choosing a film";
+    }
+    if (currentState.phase === "break") return "Turn complete · next drawer coming up";
+    return `Round ${currentState.round} of ${currentState.rounds} · ${secondsLeft}s`;
+  }
+
+  return (
+    <main className="shell">
+      <header>
+        <div className="brand">
+          <h1>Doodlewood</h1>
+          <p>A Nilay Kulkarni Production</p>
+        </div>
+        <div className="brand-mark" aria-hidden="true">🎬</div>
+      </header>
+
+      {!joined ? (
+        <section className="lobby">
+          <h2>Draw a clue. Guess the movie.</h2>
+          <p>Play with friends online and see who knows their films best.</p>
+          <div className="home-actions">
+            <button className="new-game-button" onClick={() => { setError(""); setDialog("new"); }} type="button">
+              Start a new game
+            </button>
+            <button className="join-game-button" onClick={() => { setError(""); setDialog("join"); }} type="button">
+              Join a game
+            </button>
+          </div>
+        </section>
+      ) : (
+        <section className="game">
+          <div className="game-titlebar">
+            <div className="game-title-icon"><Icon name="film" size={25} /></div>
+            <div className="game-title-copy">
+              <span className="game-eyebrow">FRIENDS' MOVIE NIGHT</span>
+              <h2>Draw it. Guess it.</h2>
+            </div>
+            <span className="live-badge"><span className="live-dot" />ROOM LIVE</span>
+          </div>
+          <div className="drawing-panel">
+            <div className="canvas-kicker">
+              <span>THE SKETCHBOARD</span>
+              {currentState?.phase === "draw" && <span className="round-chip">ROUND {currentState.round} / {currentState.rounds}</span>}
+            </div>
+            <div className="canvas-head">
+              <div className="status" aria-live="polite">
+                <span className="leader-badge"><Icon name="crown" />Leader: {leaderName ?? "—"}</span>
+                <span className={`phase-badge phase-${currentState?.phase ?? "lobby"}`}>
+                  <Icon name={currentState?.phase === "draw" ? "clock" : "film"} />
+                  {renderStatus()}
+                </span>
+              </div>
+              <div className="word" aria-live="polite">{displayedWord}</div>
+            </div>
+            <div className="choices">
+              {choices.map((choice, index) => (
+                <button key={`${choice}-${index}`} onClick={() => socket.emit("choose", index)}>
+                  {choice}
+                </button>
+              ))}
+            </div>
+            <div className="canvas-wrap">
+              <canvas
+                aria-label="Shared drawing canvas"
+                height={HEIGHT}
+                onPointerCancel={() => { lastPoint.current = null; }}
+                onPointerDown={startStroke}
+                onPointerMove={continueStroke}
+                onPointerUp={() => { lastPoint.current = null; }}
+                ref={canvasRef}
+                width={WIDTH}
+              />
+            </div>
+            {isDrawer && (
+              <div className="tools">
+                <label className="colour-control">
+                  <Icon name="palette" />
+                  <span>Pen color</span>
+                  <input aria-label="Pen color" onChange={event => setColour(event.target.value)} type="color" value={colour} />
+                </label>
+                <label className="size-control">
+                  <span>Pen size</span>
+                  <input
+                    aria-label="Pen size"
+                    max={30}
+                    min={2}
+                    onChange={event => setBrushSize(Number(event.target.value))}
+                    type="range"
+                    value={brushSize}
+                  />
+                </label>
+                <button className="clear-button" onClick={clearStroke} type="button"><Icon name="eraser" />Clear drawing</button>
+              </div>
+            )}
+          </div>
+
+          <aside className="side-panel">
+            <div className="side-heading">
+              <span className="side-heading-icon"><Icon name="message" /></span>
+              <div><h2>Room chat</h2><p>Guess the film and cheer each other on</p></div>
+              <span className="live-dot" aria-label="Live" />
+            </div>
+            <div className="room-actions">
+              <button className="invite-button" onClick={() => void copyInvite()} type="button"><Icon name="link" />Copy invite link</button>
+              {currentState?.phase === "lobby" && currentState.host === playerId && (
+                <button className="start-button" disabled={!canStart} onClick={() => socket.emit("start")} type="button">
+                  <Icon name="play" />
+                  Start game
+                </button>
+              )}
+            </div>
+            <div className="room-summary">
+              <span><Icon name="users" />{currentState?.players.length ?? 0}/{currentState?.maxPlayers ?? 0}</span>
+              <span><Icon name="clock" />{currentState?.drawSeconds ?? 0}s turns</span>
+              <span><Icon name="film" />{currentState?.rounds ?? 0} rounds</span>
+            </div>
+            {error && <p className="error invite-feedback" role="status">{error}</p>}
+            <div aria-live="polite" className="chat-log" ref={logRef}>
+              {chat.map((message, index) => (
+                <div className={message.type} key={`${index}-${message.text}`}>{message.text}</div>
+              ))}
+            </div>
+            <form className="guess-form" onSubmit={submitGuess}>
+              <input
+                autoComplete="off"
+                disabled={guessLocked}
+                maxLength={80}
+                name="guess"
+                placeholder={currentState?.phase === "lobby" ? "Waiting for the game"
+                  : currentState?.phase === "pick" ? "Waiting for the word"
+                    : guessLocked ? "You cannot guess right now" : "Type your guess"}
+              />
+              <button disabled={guessLocked} type="submit"><Icon name="send" />Send</button>
+            </form>
+            <div className="score-heading">
+              <span className="score-heading-icon"><Icon name="trophy" /></span>
+              <h3>Scoreboard</h3>
+              <span>{currentState?.players.length ?? 0} players</span>
+            </div>
+            <ol className="players">
+              {currentState?.players.map(player => (
+                    <li className={player.id === currentState.drawer ? "player-drawing" : ""} key={player.id}>
+                  <span>
+                    {player.name}
+                        {player.id === currentState.host && <small className="player-tag leader-tag"><Icon name="crown" />Leader</small>}
+                        {player.id === currentState.drawer && <small className="player-tag drawing-tag">Drawing</small>}
+                        {player.guessed && player.id !== currentState.drawer && <small className="player-tag guessed-tag">Guessed</small>}
+                  </span>
+                  <strong>{player.score}</strong>
+                </li>
+              ))}
+            </ol>
+          </aside>
+        </section>
+      )}
+
+      {dialog && (
+        <div
+          className="modal-backdrop"
+          onKeyDown={event => {
+            if (event.key === "Escape" && dialog !== "exit") setDialog(null);
+          }}
+        >
+          {dialog === "new" && (
+            <section aria-labelledby="new-game-title" aria-modal="true" className="modal" role="dialog">
+              <h2 id="new-game-title">Set up your game</h2>
+              <p>Choose the rules, then invite your friends.</p>
+              <form onSubmit={event => {
+                event.preventDefault();
+                joinGame(null, settings);
+              }}>
+                <label className="modal-field">
+                  <span>Your nickname</span>
+                  <input autoComplete="nickname" maxLength={16} onChange={event => setName(event.target.value)} required value={name} />
+                </label>
+                <label className="modal-field">
+                  <span>Time to guess</span>
+                  <select
+                    onChange={event => setSettings(current => ({ ...current, drawSeconds: Number(event.target.value) }))}
+                    value={settings.drawSeconds}
+                  >
+                    {Array.from({ length: 10 }, (_, index) => index + 1).map(minutes => (
+                      <option key={minutes} value={minutes * 60}>
+                        {minutes} {minutes === 1 ? "minute" : "minutes"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="modal-field">
+                  <span>Player limit</span>
+                  <select
+                    onChange={event => setSettings(current => ({ ...current, maxPlayers: Number(event.target.value) }))}
+                    value={settings.maxPlayers}
+                  >
+                    {Array.from({ length: 9 }, (_, index) => index + 2).map(count => (
+                      <option key={count} value={count}>{count} players</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="modal-field">
+                  <span>Rounds</span>
+                  <select onChange={event => setSettings(current => ({ ...current, rounds: Number(event.target.value) }))} value={settings.rounds}>
+                    {[1, 2, 3, 4, 5].map(roundCount => (
+                      <option key={roundCount} value={roundCount}>{roundCount} rounds</option>
+                    ))}
+                  </select>
+                </label>
+                {error && <p className="error" role="status">{error}</p>}
+                <div className="modal-actions">
+                  <button className="join-game-button" onClick={() => setDialog(null)} type="button">Cancel</button>
+                  <button className="new-game-button" disabled={joining} type="submit">
+                    {joining ? "Creating…" : "Create game"}
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
+          {dialog === "join" && (
+            <section aria-labelledby="join-game-title" aria-modal="true" className="modal" role="dialog">
+              <h2 id="join-game-title">Join a game</h2>
+              <p>Enter your name and the room code from your friend.</p>
+              <form onSubmit={event => { event.preventDefault(); joinGame(roomCode.trim().toUpperCase()); }}>
+                <label className="modal-field">
+                  <span>Your nickname</span>
+                  <input autoComplete="nickname" maxLength={16} onChange={event => setName(event.target.value)} required value={name} />
+                </label>
+                <label className="modal-field">
+                  <span>Room code</span>
+                  <input autoCapitalize="characters" maxLength={8} onChange={event => setRoomCode(event.target.value.toUpperCase())} required value={roomCode} />
+                </label>
+                {error && <p className="error" role="status">{error}</p>}
+                <div className="modal-actions">
+                  <button className="join-game-button" onClick={() => setDialog(null)} type="button">Cancel</button>
+                  <button className="new-game-button" disabled={joining} type="submit">
+                    {joining ? "Joining…" : "Join game"}
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
+          {dialog === "exit" && (
+            <section aria-labelledby="exit-game-title" aria-modal="true" className="modal" role="alertdialog">
+              <h2 id="exit-game-title">Leave this game?</h2>
+              <p>You’ll leave the room and may lose your turn. Are you sure?</p>
+              <div className="modal-actions">
+                <button className="join-game-button" onClick={() => setDialog(null)} type="button">Stay in game</button>
+                <button className="exit-button" onClick={exitGame} type="button">Leave game</button>
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+    </main>
+  );
+}
+
+export default App;

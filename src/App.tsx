@@ -1,12 +1,29 @@
 import { useEffect, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
 import { socket } from "./socket";
-import type { ChatMessage, JoinResponse, NewGameSettings, RoomState, Stroke } from "./types";
+import type {
+  ChatMessage,
+  GameResult,
+  JoinRequest,
+  JoinResponse,
+  NewGameSettings,
+  PlayerReportNotice,
+  PlayerView,
+  ReportReason,
+  RoomState,
+  Stroke,
+} from "./types";
 
 const WIDTH = 800;
 const HEIGHT = 560;
-type Dialog = "new" | "join" | "exit" | null;
-type IconName = "film" | "crown" | "clock" | "users" | "message" | "trophy" | "link" | "send" | "palette" | "eraser" | "play";
+type Dialog = "new" | "join" | "exit" | "kick" | "report" | null;
+type IconName = "film" | "crown" | "clock" | "users" | "message" | "trophy" | "link" | "send" | "palette" | "eraser" | "play" | "undo";
 const DEFAULT_SETTINGS: NewGameSettings = { drawSeconds: 120, maxPlayers: 8, rounds: 3 };
+const REPORT_REASONS: Array<{ value: ReportReason; label: string }> = [
+  { value: "inappropriate_name", label: "Inappropriate name" },
+  { value: "harassment", label: "Harassment or bullying" },
+  { value: "spam", label: "Spam or disruption" },
+  { value: "other", label: "Other concern" },
+];
 
 const ICONS: Record<IconName, ReactNode> = {
   film: <><rect height="14" rx="2" width="20" x="2" y="5" /><path d="M2 10h20M7 5l3 5m3-5 3 5m-9 4 3 5m3-5 3 5" /></>,
@@ -20,6 +37,7 @@ const ICONS: Record<IconName, ReactNode> = {
   palette: <><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1.4-3.4 2 2 0 0 1 1.4-3.4H18a3 3 0 0 0 3-3c0-4.4-4-8.2-9-8.2Z" /><circle cx="7.5" cy="10" r=".8" /><circle cx="11" cy="7" r=".8" /><circle cx="16" cy="8" r=".8" /></>,
   eraser: <><path d="m7 21 10-10-6-6L1 15l6 6Zm0 0h14M15 7l4 4" /></>,
   play: <><path d="m8 5 12 7-12 7V5Z" /></>,
+  undo: <><path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-2" /></>,
 };
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
@@ -44,6 +62,8 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const lastPoint = useRef<[number, number] | null>(null);
+  const currentStrokeId = useRef<string | null>(null);
+  const strokeSequence = useRef(0);
   const [dialog, setDialog] = useState<Dialog>(() =>
     new URLSearchParams(window.location.search).has("room") ? "join" : null);
   const [name, setName] = useState("");
@@ -51,9 +71,18 @@ function App() {
   const [settings, setSettings] = useState<NewGameSettings>(DEFAULT_SETTINGS);
   const [joined, setJoined] = useState(false);
   const [joining, setJoining] = useState(false);
+  const [joinPending, setJoinPending] = useState(false);
+  const [joinRequests, setJoinRequests] = useState<JoinRequest[]>([]);
   const [error, setError] = useState("");
+  const [homeNotice, setHomeNotice] = useState("");
+  const [moderationStatus, setModerationStatus] = useState("");
+  const [reportNotices, setReportNotices] = useState<PlayerReportNotice[]>([]);
+  const [reportTarget, setReportTarget] = useState<PlayerView | null>(null);
+  const [reportReason, setReportReason] = useState<ReportReason>("inappropriate_name");
+  const [kickTarget, setKickTarget] = useState<PlayerView | null>(null);
   const [playerId, setPlayerId] = useState("");
   const [state, setState] = useState<RoomState | null>(null);
+  const [gameResult, setGameResult] = useState<GameResult | null>(null);
   const [secret, setSecret] = useState("");
   const [choices, setChoices] = useState<string[]>([]);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
@@ -66,26 +95,88 @@ function App() {
   useEffect(() => {
     const onState = (nextState: RoomState) => {
       setState(nextState);
+      if (nextState.host !== socket.id) setJoinRequests([]);
       setSecondsLeft(nextState.ends);
       setEndsAt(Date.now() + nextState.ends * 1000);
       if (nextState.phase !== "draw") setSecret("");
       if (nextState.phase !== "pick") setChoices([]);
     };
     const onStroke = (stroke: Stroke) => setStrokes(current => [...current, stroke]);
-    const onClear = () => setStrokes([]);
+    const onUndo = (strokeId: string) => setStrokes(current => current.filter(stroke => stroke.strokeId !== strokeId));
+    const onClear = () => {
+      lastPoint.current = null;
+      currentStrokeId.current = null;
+      setStrokes([]);
+    };
+    const onGameOver = (result: GameResult) => {
+      setDialog(null);
+      setGameResult(result);
+    };
+    const onJoinPending = () => {
+      setJoinPending(true);
+      setError("Your request is waiting for the room leader.");
+    };
+    const onJoinRequest = (request: JoinRequest) => {
+      setJoinRequests(current => current.some(item => item.requestId === request.requestId)
+        ? current
+        : [...current, request]);
+    };
+    const onJoinRequestClosed = (requestId: string) => {
+      setJoinRequests(current => current.filter(request => request.requestId !== requestId));
+    };
+    const onPlayerReport = (report: PlayerReportNotice) => {
+      setReportNotices(current => [...current.slice(-4), report]);
+    };
+    const onKicked = (acknowledge: () => void) => {
+      acknowledge();
+      setJoined(false);
+      setJoining(false);
+      setJoinPending(false);
+      setDialog(null);
+      setState(null);
+      setPlayerId("");
+      setStrokes([]);
+      setChat([]);
+      setSecret("");
+      setChoices([]);
+      setGameResult(null);
+      setJoinRequests([]);
+      setReportNotices([]);
+      setReportTarget(null);
+      setKickTarget(null);
+      setModerationStatus("");
+      setHomeNotice("The room leader removed you from the room.");
+      setRoomCode("");
+      setError("");
+      window.history.replaceState(null, "", window.location.pathname);
+    };
     const onWord = (word: string) => setSecret(word);
     const onChoices = (nextChoices: string[]) => setChoices(nextChoices);
     const onChat = (message: ChatMessage) => setChat(current => [...current.slice(-99), message]);
 
     socket.on("state", onState);
+    socket.on("gameOver", onGameOver);
+    socket.on("joinPending", onJoinPending);
+    socket.on("joinRequest", onJoinRequest);
+    socket.on("joinRequestClosed", onJoinRequestClosed);
+    socket.on("playerReport", onPlayerReport);
+    socket.on("kicked", onKicked);
     socket.on("stroke", onStroke);
+    socket.on("undo", onUndo);
     socket.on("clear", onClear);
     socket.on("word", onWord);
     socket.on("choices", onChoices);
     socket.on("chat", onChat);
     return () => {
       socket.off("state", onState);
+      socket.off("gameOver", onGameOver);
+      socket.off("joinPending", onJoinPending);
+      socket.off("joinRequest", onJoinRequest);
+      socket.off("joinRequestClosed", onJoinRequestClosed);
+      socket.off("playerReport", onPlayerReport);
+      socket.off("kicked", onKicked);
       socket.off("stroke", onStroke);
+      socket.off("undo", onUndo);
       socket.off("clear", onClear);
       socket.off("word", onWord);
       socket.off("choices", onChoices);
@@ -145,20 +236,31 @@ function App() {
     currentState.drawer === playerId || Boolean(myPlayer?.guessed);
   const displayedWord = isDrawer ? secret : currentState?.mask ?? "";
   const leaderName = currentState?.players.find(player => player.id === currentState.host)?.name;
+  const winningScore = gameResult?.standings[0]?.score;
+  const winningPlayers = gameResult?.standings.filter(player => player.score === winningScore) ?? [];
+  const currentJoinRequest = joinRequests[0];
 
   function joinGame(code: string | null, newSettings?: NewGameSettings): void {
     if (joining) return;
     setJoining(true);
+    setJoinPending(false);
     setError("");
+    setHomeNotice("");
     if (!socket.connected) socket.connect();
     socket.emit("join", { name, code, settings: newSettings }, (response: JoinResponse) => {
       setJoining(false);
+      setJoinPending(false);
       if (response.error || !response.code) {
         setError(response.error ?? "Could not join the room.");
         return;
       }
       setPlayerId(socket.id ?? "");
       setJoined(true);
+      setHomeNotice("");
+      setModerationStatus("");
+      setJoinRequests([]);
+      setReportNotices([]);
+      setGameResult(null);
       window.history.replaceState(null, "", `?room=${encodeURIComponent(response.code)}`);
       setDialog(null);
       setStrokes(response.strokes ?? []);
@@ -170,18 +272,68 @@ function App() {
     });
   }
 
-  function exitGame(): void {
-    socket.disconnect();
+  function clearRoomState(notice = ""): void {
     setJoined(false);
     setDialog(null);
     setState(null);
+    setGameResult(null);
     setPlayerId("");
     setStrokes([]);
     setChat([]);
     setSecret("");
     setChoices([]);
+    setJoinRequests([]);
+    setReportNotices([]);
+    setReportTarget(null);
+    setKickTarget(null);
+    setModerationStatus("");
+    setHomeNotice(notice);
     setRoomCode("");
     window.history.replaceState(null, "", window.location.pathname);
+  }
+
+  function exitGame(): void {
+    socket.disconnect();
+    clearRoomState();
+  }
+
+  function answerJoinRequest(request: JoinRequest, allow: boolean): void {
+    setJoinRequests(current => current.filter(item => item.requestId !== request.requestId));
+    socket.emit("respondToJoin", request.requestId, allow);
+  }
+
+  function openKickDialog(player: PlayerView): void {
+    setKickTarget(player);
+    setModerationStatus("");
+    setDialog("kick");
+  }
+
+  function confirmKick(): void {
+    if (!kickTarget) return;
+    const target = kickTarget;
+    socket.emit("kickPlayer", target.id, response => {
+      setDialog(null);
+      setKickTarget(null);
+      setModerationStatus(response.error ?? `${target.name} was removed from the room.`);
+    });
+  }
+
+  function openReportDialog(player: PlayerView): void {
+    setReportTarget(player);
+    setReportReason("inappropriate_name");
+    setModerationStatus("");
+    setDialog("report");
+  }
+
+  function submitReport(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    if (!reportTarget) return;
+    const target = reportTarget;
+    socket.emit("reportPlayer", target.id, reportReason, response => {
+      setDialog(null);
+      setReportTarget(null);
+      setModerationStatus(response.error ?? `Your report about ${target.name} was sent privately to the leader.`);
+    });
   }
 
   function submitGuess(event: FormEvent<HTMLFormElement>): void {
@@ -214,13 +366,16 @@ function App() {
     if (!isDrawer) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     lastPoint.current = pointFromEvent(event);
+    currentStrokeId.current = `${socket.id ?? "client"}-${Date.now()}-${++strokeSequence.current}`;
   }
 
   function continueStroke(event: PointerEvent<HTMLCanvasElement>): void {
     const previous = lastPoint.current;
-    if (!previous || !isDrawer) return;
+    const strokeId = currentStrokeId.current;
+    if (!previous || !strokeId || !isDrawer) return;
     const next = pointFromEvent(event);
     const stroke: Stroke = {
+      strokeId,
       p: [previous[0], previous[1], next[0], next[1]],
       c: colour,
       w: brushSize,
@@ -233,8 +388,17 @@ function App() {
   }
 
   function clearStroke(): void {
+    lastPoint.current = null;
+    currentStrokeId.current = null;
     setStrokes([]);
     socket.emit("clear");
+  }
+
+  function undoLastStroke(): void {
+    if (!strokes.length) return;
+    lastPoint.current = null;
+    currentStrokeId.current = null;
+    socket.emit("undo");
   }
 
   function renderStatus(): string {
@@ -272,6 +436,7 @@ function App() {
                 Join a game
               </button>
             </div>
+            {homeNotice && <p className="home-notice" role="status">{homeNotice}</p>}
           </section>
           <footer className="production-credit">A Nilay Kulkarni Production</footer>
         </>
@@ -311,10 +476,10 @@ function App() {
               <canvas
                 aria-label="Shared drawing canvas"
                 height={HEIGHT}
-                onPointerCancel={() => { lastPoint.current = null; }}
+                onPointerCancel={() => { lastPoint.current = null; currentStrokeId.current = null; }}
                 onPointerDown={startStroke}
                 onPointerMove={continueStroke}
-                onPointerUp={() => { lastPoint.current = null; }}
+                onPointerUp={() => { lastPoint.current = null; currentStrokeId.current = null; }}
                 ref={canvasRef}
                 width={WIDTH}
               />
@@ -337,6 +502,9 @@ function App() {
                     value={brushSize}
                   />
                 </label>
+                <button className="undo-button" disabled={!strokes.length} onClick={undoLastStroke} type="button">
+                  <Icon name="undo" />Undo
+                </button>
                 <button className="clear-button" onClick={clearStroke} type="button"><Icon name="eraser" />Clear drawing</button>
               </div>
             )}
@@ -363,6 +531,23 @@ function App() {
               <span><Icon name="film" />{currentState?.rounds ?? 0} rounds</span>
             </div>
             {error && <p className="error invite-feedback" role="status">{error}</p>}
+            {moderationStatus && <p className="moderation-status" role="status">{moderationStatus}</p>}
+            {reportNotices.length > 0 && (
+              <section aria-label="Private reports" className="report-notices">
+                <h3>Private reports</h3>
+                {reportNotices.map((report, index) => (
+                  <div className="report-notice" key={`${report.reporterName}-${report.targetName}-${index}`}>
+                    <p>
+                      <strong>{report.reporterName}</strong> reported <strong>{report.targetName}</strong>
+                      {" · "}{REPORT_REASONS.find(reason => reason.value === report.reason)?.label}
+                    </p>
+                    <button onClick={() => setReportNotices(current => current.filter((_, itemIndex) => itemIndex !== index))} type="button">
+                      Dismiss
+                    </button>
+                  </div>
+                ))}
+              </section>
+            )}
             <div aria-live="polite" className="chat-log" ref={logRef}>
               {chat.map((message, index) => (
                 <div className={message.type} key={`${index}-${message.text}`}>{message.text}</div>
@@ -387,13 +572,21 @@ function App() {
             </div>
             <ol className="players">
               {currentState?.players.map(player => (
-                    <li className={player.id === currentState.drawer ? "player-drawing" : ""} key={player.id}>
+                <li className={player.id === currentState.drawer ? "player-drawing" : ""} key={player.id}>
                   <span>
                     {player.name}
-                        {player.id === currentState.host && <small className="player-tag leader-tag"><Icon name="crown" />Leader</small>}
-                        {player.id === currentState.drawer && <small className="player-tag drawing-tag">Drawing</small>}
-                        {player.guessed && player.id !== currentState.drawer && <small className="player-tag guessed-tag">Guessed</small>}
+                    {player.id === currentState.host && <small className="player-tag leader-tag"><Icon name="crown" />Leader</small>}
+                    {player.id === currentState.drawer && <small className="player-tag drawing-tag">Drawing</small>}
+                    {player.guessed && player.id !== currentState.drawer && <small className="player-tag guessed-tag">Guessed</small>}
                   </span>
+                  {player.id !== playerId && (
+                    <div className="player-actions">
+                      {currentState.host === playerId && (
+                        <button className="kick-player-button" onClick={() => openKickDialog(player)} type="button">Kick</button>
+                      )}
+                      <button className="report-player-button" onClick={() => openReportDialog(player)} type="button">Report</button>
+                    </div>
+                  )}
                   <strong>{player.score}</strong>
                 </li>
               ))}
@@ -406,7 +599,9 @@ function App() {
         <div
           className="modal-backdrop"
           onKeyDown={event => {
-            if (event.key === "Escape" && dialog !== "exit") setDialog(null);
+            if (event.key === "Escape" && dialog !== "exit" && !(dialog === "join" && joinPending)) {
+              setDialog(null);
+            }
           }}
         >
           {dialog === "new" && (
@@ -477,11 +672,23 @@ function App() {
                   <span>Room code</span>
                   <input autoCapitalize="characters" maxLength={8} onChange={event => setRoomCode(event.target.value.toUpperCase())} required value={roomCode} />
                 </label>
-                {error && <p className="error" role="status">{error}</p>}
+                {error && <p className={joinPending ? "pending-status" : "error"} role="status">{error}</p>}
                 <div className="modal-actions">
-                  <button className="join-game-button" onClick={() => setDialog(null)} type="button">Cancel</button>
+                  <button
+                    className="join-game-button"
+                    disabled={joining && !joinPending}
+                    onClick={() => {
+                      if (joinPending) socket.emit("cancelJoin");
+                      setJoining(false);
+                      setJoinPending(false);
+                      setDialog(null);
+                    }}
+                    type="button"
+                  >
+                    {joinPending ? "Cancel request" : "Cancel"}
+                  </button>
                   <button className="new-game-button" disabled={joining} type="submit">
-                    {joining ? "Joining…" : "Join game"}
+                    {joinPending ? "Waiting for approval…" : joining ? "Joining…" : "Join game"}
                   </button>
                 </div>
               </form>
@@ -498,6 +705,79 @@ function App() {
               </div>
             </section>
           )}
+
+          {dialog === "kick" && kickTarget && (
+            <section aria-labelledby="kick-player-title" aria-modal="true" className="modal" role="alertdialog">
+              <h2 id="kick-player-title">Remove {kickTarget.name}?</h2>
+              <p>They’ll be removed from this room. If they request to rejoin, you can deny the request.</p>
+              <div className="modal-actions">
+                <button className="join-game-button" onClick={() => { setDialog(null); setKickTarget(null); }} type="button">Cancel</button>
+                <button className="exit-button" onClick={confirmKick} type="button">Kick player</button>
+              </div>
+            </section>
+          )}
+
+          {dialog === "report" && reportTarget && (
+            <section aria-labelledby="report-player-title" aria-modal="true" className="modal" role="dialog">
+              <h2 id="report-player-title">Report {reportTarget.name}</h2>
+              <p>This report will be sent privately to the room leader and won’t be saved.</p>
+              <form onSubmit={submitReport}>
+                <label className="modal-field">
+                  <span>Reason</span>
+                  <select onChange={event => setReportReason(event.target.value as ReportReason)} value={reportReason}>
+                    {REPORT_REASONS.map(reason => (
+                      <option key={reason.value} value={reason.value}>{reason.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <div className="modal-actions">
+                  <button className="join-game-button" onClick={() => { setDialog(null); setReportTarget(null); }} type="button">Cancel</button>
+                  <button className="new-game-button" type="submit">Send report</button>
+                </div>
+              </form>
+            </section>
+          )}
+        </div>
+      )}
+
+      {gameResult && (
+        <div className="modal-backdrop results-backdrop">
+          <section aria-labelledby="game-results-title" aria-modal="true" className="modal results-modal" role="dialog">
+            <div className="results-trophy"><Icon name="trophy" size={30} /></div>
+            <p className="results-kicker">{gameResult.reason}</p>
+            <h2 id="game-results-title">And the winner is…</h2>
+            <div className="results-winner">
+              <strong>{winningPlayers.map(player => player.name).join(" & ") || "No winner"}</strong>
+              {winningScore !== undefined && <span>{winningScore} points</span>}
+            </div>
+            <ol className="results-scores">
+              {gameResult.standings.map((player, index) => (
+                <li key={`${player.name}-${index}`}>
+                  <span className="results-rank">{index + 1}</span>
+                  <span className="results-name">{player.name}</span>
+                  <strong>{player.score} pts</strong>
+                </li>
+              ))}
+            </ol>
+            <div className="modal-actions">
+              <button className="new-game-button" onClick={() => setGameResult(null)} type="button">Back to room</button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {currentJoinRequest && joined && currentState?.host === playerId && (
+        <div className="modal-backdrop join-request-backdrop">
+          <section aria-labelledby="join-request-title" aria-modal="true" className="modal join-request-modal" role="dialog">
+            <p className="results-kicker">ROOM ACCESS</p>
+            <h2 id="join-request-title">Join request</h2>
+            <p><strong>{currentJoinRequest.playerName}</strong> wants to join your game.</p>
+            <p className="join-request-note">Only allow people you want in the room.</p>
+            <div className="modal-actions">
+              <button className="exit-button" onClick={() => answerJoinRequest(currentJoinRequest, false)} type="button">Deny</button>
+              <button className="new-game-button" onClick={() => answerJoinRequest(currentJoinRequest, true)} type="button">Allow</button>
+            </div>
+          </section>
         </div>
       )}
     </main>

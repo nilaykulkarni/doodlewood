@@ -44,6 +44,15 @@ export function isMovieGuessCorrect(guess: string, answer: string): boolean {
   if (!normalizedGuess || !normalizedAnswer) return false;
   if (normalizedGuess === normalizedAnswer) return true;
 
+  const answerWords = answer
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .match(/[a-z0-9]+/g) ?? [];
+  if (answerWords.some(word => word.length >= 5 && normalizeMovieName(word) === normalizedGuess)) {
+    return true;
+  }
+
   const answerLength = normalizedAnswer.length;
   const allowedTypos = answerLength < 5 ? 0 : answerLength < 12 ? 1 : answerLength < 24 ? 2 : 3;
   if (Math.abs(normalizedGuess.length - answerLength) > allowedTypos) return false;

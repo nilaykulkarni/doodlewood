@@ -437,6 +437,12 @@ io.on("connection", (socket: GameSocket) => {
     say(room.code, `${me.name}: ${text}`);
   });
 
+  socket.on("sendMessage", raw => {
+    const text = String(raw ?? "").trim().slice(0, 80);
+    if (!room || !me || !text) return;
+    say(room.code, `${me.name}: ${text}`);
+  });
+
   socket.on("disconnect", () => {
     if (pendingJoin) removePendingJoin(pendingJoin);
     if (!room || !me) return;

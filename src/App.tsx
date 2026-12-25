@@ -24,6 +24,16 @@ const REPORT_REASONS: Array<{ value: ReportReason; label: string }> = [
   { value: "spam", label: "Spam or disruption" },
   { value: "other", label: "Other concern" },
 ];
+const QUICK_EMOJIS = [
+  { emoji: "😀", label: "Smile" },
+  { emoji: "😂", label: "Laugh" },
+  { emoji: "🎉", label: "Celebrate" },
+  { emoji: "❤️", label: "Heart" },
+  { emoji: "👏", label: "Clap" },
+  { emoji: "🤔", label: "Thinking" },
+  { emoji: "🔥", label: "Fire" },
+  { emoji: "👍", label: "Thumbs up" },
+];
 
 const ICONS: Record<IconName, ReactNode> = {
   film: <><rect height="14" rx="2" width="20" x="2" y="5" /><path d="M2 10h20M7 5l3 5m3-5 3 5m-9 4 3 5m3-5 3 5" /></>,
@@ -75,6 +85,7 @@ function App() {
   const [joinRequests, setJoinRequests] = useState<JoinRequest[]>([]);
   const [error, setError] = useState("");
   const [homeNotice, setHomeNotice] = useState("");
+  const [transientNotice, setTransientNotice] = useState("");
   const [moderationStatus, setModerationStatus] = useState("");
   const [reportNotices, setReportNotices] = useState<PlayerReportNotice[]>([]);
   const [reportTarget, setReportTarget] = useState<PlayerView | null>(null);
@@ -91,6 +102,12 @@ function App() {
   const [brushSize, setBrushSize] = useState(5);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [endsAt, setEndsAt] = useState(0);
+
+  useEffect(() => {
+    if (!transientNotice) return;
+    const timer = window.setTimeout(() => setTransientNotice(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [transientNotice]);
 
   useEffect(() => {
     const onState = (nextState: RoomState) => {
@@ -258,6 +275,7 @@ function App() {
       setPlayerId(socket.id ?? "");
       setJoined(true);
       setHomeNotice("");
+      setTransientNotice("");
       setModerationStatus("");
       setJoinRequests([]);
       setReportNotices([]);
@@ -287,6 +305,7 @@ function App() {
     setReportNotices([]);
     setReportTarget(null);
     setKickTarget(null);
+    setTransientNotice("");
     setModerationStatus("");
     setHomeNotice(notice);
     setRoomCode("");
@@ -315,7 +334,8 @@ function App() {
     socket.emit("kickPlayer", target.id, response => {
       setDialog(null);
       setKickTarget(null);
-      setModerationStatus(response.error ?? `${target.name} was removed from the room.`);
+      if (response.error) setModerationStatus(response.error);
+      else setTransientNotice(`${target.name} was removed from the room.`);
     });
   }
 
@@ -333,22 +353,24 @@ function App() {
     socket.emit("reportPlayer", target.id, reportReason, response => {
       setDialog(null);
       setReportTarget(null);
-      setModerationStatus(response.error ?? `Your report about ${target.name} was sent privately to the leader.`);
+      if (response.error) setModerationStatus(response.error);
+      else setTransientNotice(`Your report about ${target.name} was sent privately to the leader.`);
     });
   }
 
-  function submitGuess(event: FormEvent<HTMLFormElement>): void {
+  function submitChatOrGuess(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     const input = event.currentTarget.elements.namedItem("guess");
     if (!(input instanceof HTMLInputElement) || !input.value.trim()) return;
-    socket.emit("guess", input.value);
+    if (guessLocked) socket.emit("sendMessage", input.value);
+    else socket.emit("guess", input.value);
     input.value = "";
   }
 
   async function copyInvite(): Promise<void> {
     try {
       await navigator.clipboard.writeText(window.location.href);
-      setError("Invite link copied.");
+      setTransientNotice("Invite link copied.");
     } catch (clipboardError) {
       console.error("Could not copy invite link.", clipboardError);
       setError("Could not copy the invite link. Copy the page URL from your browser.");
@@ -533,6 +555,7 @@ function App() {
             </div>
             {error && <p className="error invite-feedback" role="status">{error}</p>}
             {moderationStatus && <p className="moderation-status" role="status">{moderationStatus}</p>}
+            {transientNotice && <p className="transient-notice" role="status">{transientNotice}</p>}
             {reportNotices.length > 0 && (
               <section aria-label="Private reports" className="report-notices">
                 <h3>Private reports</h3>
@@ -554,17 +577,27 @@ function App() {
                 <div className={message.type} key={`${index}-${message.text}`}>{message.text}</div>
               ))}
             </div>
-            <form className="guess-form" onSubmit={submitGuess}>
+            <div aria-label="Quick emoji reactions" className="emoji-picker" role="group">
+              {QUICK_EMOJIS.map(({ emoji, label }) => (
+                <button
+                  aria-label={`Send ${label} reaction`}
+                  key={emoji}
+                  onClick={() => socket.emit("sendMessage", emoji)}
+                  title={label}
+                  type="button"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+            <form className="guess-form" onSubmit={submitChatOrGuess}>
               <input
                 autoComplete="off"
-                disabled={guessLocked}
                 maxLength={80}
                 name="guess"
-                placeholder={currentState?.phase === "lobby" ? "Waiting for the game"
-                  : currentState?.phase === "pick" ? "Waiting for the word"
-                    : guessLocked ? "You cannot guess right now" : "Type your guess"}
+                placeholder={guessLocked ? "Send a chat message" : "Type your guess"}
               />
-              <button disabled={guessLocked} type="submit"><Icon name="send" />Send</button>
+              <button type="submit"><Icon name="send" />Send</button>
             </form>
             <div className="score-heading">
               <span className="score-heading-icon"><Icon name="trophy" /></span>

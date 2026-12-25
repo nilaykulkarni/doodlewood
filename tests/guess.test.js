@@ -16,6 +16,11 @@ test("allows a couple of mistakes in longer movie names", () => {
   assert.equal(isMovieGuessCorrect("Zindagi Na Milagi Dabara", "Zindagi Na Milegi Dobara"), true);
 });
 
+test("accepts a distinctive full word from a longer movie title", () => {
+  assert.equal(isMovieGuessCorrect("Gangubai", "Gangubai Kathiawadi"), true);
+  assert.equal(isMovieGuessCorrect("The", "The Avengers"), false);
+});
+
 test("rejects unrelated guesses and keeps short titles strict", () => {
   assert.equal(isMovieGuessCorrect("banana", "Lagaan"), false);
   assert.equal(isMovieGuessCorrect("Dog", "Don"), false);

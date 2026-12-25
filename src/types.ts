@@ -83,6 +83,7 @@ export interface ClientToServerEvents {
   undo: () => void;
   clear: () => void;
   guess: (text: string) => void;
+  sendMessage: (text: string) => void;
   kickPlayer: (targetId: string, reply: (response: ActionResponse) => void) => void;
   reportPlayer: (targetId: string, reason: ReportReason, reply: (response: ActionResponse) => void) => void;
 }

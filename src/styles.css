@@ -246,6 +246,7 @@ canvas { display: block; width: 100%; height: auto; background: #fff; touch-acti
 .kick-player-button { background: #ef476f; color: #fff; }
 .report-player-button { background: #ffffff24; color: #fff; }
 .moderation-status { margin: 8px 0; color: #ffdf9a; font-size: .8rem; }
+.transient-notice { margin: 8px 0; color: #9cebbc; font-size: .8rem; }
 .report-notices { max-height: 170px; overflow-y: auto; margin: 10px 0; padding: 10px; border: 1px solid #ffc85748; border-radius: 12px; background: #ffc85712; }
 .report-notices h3 { margin: 0 0 7px; color: var(--gold); font-size: .78rem; }
 .report-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 0; border-top: 1px solid #ffffff18; }
@@ -254,6 +255,8 @@ canvas { display: block; width: 100%; height: auto; background: #fff; touch-acti
 .chat-log { height: 240px; overflow: auto; margin: 10px 0; padding: 9px; border: 1px solid #ffffff12; border-radius: 12px; background: linear-gradient(160deg, #1b1031, #130a27); }
 .chat-log div { padding: 5px 3px; overflow-wrap: anywhere; }
 .chat-log .good { color: #7df0a8; font-weight: 800; }
+.emoji-picker { display: flex; flex-wrap: wrap; gap: 5px; margin: -3px 0 9px; }
+.emoji-picker button { min-width: 40px; min-height: 40px; padding: 5px 8px; border: 1px solid #ffffff20; border-radius: 8px; background: #ffffff12; color: #fff; font-size: 1rem; line-height: 1; box-shadow: none; }
 .guess-form { display: flex; gap: 8px; }
 .guess-form input { flex: 1; }
 .guess-form button { display: inline-flex; align-items: center; padding-inline: 16px; }

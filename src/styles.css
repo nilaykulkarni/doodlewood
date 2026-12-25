@@ -49,6 +49,24 @@ input {
 input:focus { border-color: var(--gold); box-shadow: 0 0 0 3px #ffc85730; }
 
 .shell { width: min(1100px, calc(100% - 32px)); margin: auto; padding: 28px 0; }
+.shell-home {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  min-height: 100vh;
+  min-height: 100dvh;
+  flex-direction: column;
+}
+.shell-home::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background:
+    linear-gradient(90deg, #24133ebd, #24133e80 50%, #160b2bc7),
+    linear-gradient(0deg, #160b2b9c, #24133e42),
+    url("/bollywood-poster-collage.svg") center / cover no-repeat;
+  content: "";
+}
 header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
 .brand p {
   margin: 3px 0 0;
@@ -56,7 +74,7 @@ header { display: flex; align-items: center; justify-content: space-between; mar
   font-family: "Cinzel", Georgia, serif;
   font-size: .76rem;
   font-weight: 500;
-  letter-spacing: .1em;
+  letter-spacing: .04em;
 }
 h1 {
   margin: 0;
@@ -90,6 +108,15 @@ h1 {
 }
 .lobby h2 { margin: 0 0 6px; font-size: 1.35rem; }
 .lobby p { margin: 0 0 18px; color: var(--muted); }
+.production-credit {
+  margin-top: auto;
+  padding-top: 24px;
+  color: #f0dcae;
+  font-family: "Cinzel", Georgia, serif;
+  font-size: .68rem;
+  letter-spacing: .1em;
+  text-align: center;
+}
 .lobby-row { display: flex; gap: 10px; }
 .lobby-row input { flex: 1; }
 .error { min-height: 20px; margin: 12px 0 0 !important; color: #ff9caa !important; }

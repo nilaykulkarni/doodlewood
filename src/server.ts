@@ -1,5 +1,7 @@
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
+import { appendFile, mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { Server } from "socket.io";
@@ -36,17 +38,39 @@ interface Room {
 }
 
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
+type AuditEvent =
+  | { event: "page_visit" }
+  | { event: "player_join"; playerName: string };
 
 const app = express();
 const http = createServer(app);
 const io = new Server<ClientToServerEvents, ServerToClientEvents>(http, {
   maxHttpBufferSize: 1e4,
 });
+const auditLogPath = fileURLToPath(new URL("../logs/access.jsonl", import.meta.url));
 const movies = [...new Set(JSON.parse(readFileSync(
   fileURLToPath(new URL("../movies.json", import.meta.url)),
   "utf8",
 )) as string[])];
 const clientDirectory = fileURLToPath(new URL("./client", import.meta.url));
+let auditLogWrites: Promise<void> = Promise.resolve();
+
+function recordAuditEvent(event: AuditEvent): void {
+  const line = `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`;
+  auditLogWrites = auditLogWrites.then(async () => {
+    await mkdir(dirname(auditLogPath), { recursive: true });
+    await appendFile(auditLogPath, line, "utf8");
+  }).catch(error => {
+    console.error(`Failed to write audit log at ${auditLogPath}:`, error);
+  });
+}
+
+app.use((request, _response, next) => {
+  if (request.method === "GET" && (request.path === "/" || request.path === "/index.html")) {
+    recordAuditEvent({ event: "page_visit" });
+  }
+  next();
+});
 app.use(express.static(clientDirectory));
 app.get("*", (_request, response) => {
   response.sendFile(fileURLToPath(new URL("./client/index.html", import.meta.url)));
@@ -213,6 +237,7 @@ io.on("connection", (socket: GameSocket) => {
     }
     me = { id: socket.id, name: uniqueName, score: 0, guessed: false };
     room.players.push(me);
+    recordAuditEvent({ event: "player_join", playerName: uniqueName });
     if (room.phase !== "lobby") room.queue.push(me);
     socket.join(code);
     reply({ code, strokes: room.strokes, state: snapshot(room) });

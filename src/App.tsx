@@ -250,28 +250,31 @@ function App() {
   }
 
   return (
-    <main className="shell">
+    <main className={`shell ${joined ? "" : "shell-home"}`}>
       <header>
         <div className="brand">
           <h1>Doodlewood</h1>
-          <p>A Nilay Kulkarni Production</p>
+          <p>Bollywood movie drawing and guessing game</p>
         </div>
         <div className="brand-mark" aria-hidden="true">🎬</div>
       </header>
 
       {!joined ? (
-        <section className="lobby">
-          <h2>Draw a clue. Guess the movie.</h2>
-          <p>Play with friends online and see who knows their films best.</p>
-          <div className="home-actions">
-            <button className="new-game-button" onClick={() => { setError(""); setDialog("new"); }} type="button">
-              Start a new game
-            </button>
-            <button className="join-game-button" onClick={() => { setError(""); setDialog("join"); }} type="button">
-              Join a game
-            </button>
-          </div>
-        </section>
+        <>
+          <section className="lobby">
+            <h2>Draw a clue. Guess the movie.</h2>
+            <p>Play with friends online and see who knows their films best.</p>
+            <div className="home-actions">
+              <button className="new-game-button" onClick={() => { setError(""); setDialog("new"); }} type="button">
+                Start a new game
+              </button>
+              <button className="join-game-button" onClick={() => { setError(""); setDialog("join"); }} type="button">
+                Join a game
+              </button>
+            </div>
+          </section>
+          <footer className="production-credit">A Nilay Kulkarni Production</footer>
+        </>
       ) : (
         <section className="game">
           <div className="game-titlebar">

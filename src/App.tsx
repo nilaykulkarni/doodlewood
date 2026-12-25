@@ -254,6 +254,7 @@ function App() {
         setError(response.error ?? "Could not join the room.");
         return;
       }
+      setError("");
       setPlayerId(socket.id ?? "");
       setJoined(true);
       setHomeNotice("");

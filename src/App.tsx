@@ -3,11 +3,13 @@ import { socket } from "./socket";
 import type {
   ChatMessage,
   GameResult,
+  GameType,
   JoinRequest,
   JoinResponse,
   NewGameSettings,
   PlayerReportNotice,
   PlayerView,
+  RajaRole,
   ReportReason,
   RoomState,
   Stroke,
@@ -15,8 +17,51 @@ import type {
 
 const WIDTH = 800;
 const HEIGHT = 560;
+const ROOM_SESSION_KEY = "doodlewood.room-session";
 type Dialog = "new" | "join" | "exit" | "kick" | "report" | null;
 type IconName = "film" | "crown" | "clock" | "users" | "message" | "trophy" | "link" | "send" | "palette" | "eraser" | "play" | "undo";
+interface RoomResumeSession {
+  code: string;
+  name: string;
+  gameType: GameType;
+  token: string;
+}
+
+function readRoomResumeSession(): RoomResumeSession | null {
+  const serialized = window.sessionStorage.getItem(ROOM_SESSION_KEY);
+  if (!serialized) return null;
+  try {
+    const session = JSON.parse(serialized) as Partial<RoomResumeSession>;
+    if (typeof session.code === "string" && typeof session.name === "string" &&
+      (session.gameType === "movies" || session.gameType === "raja") &&
+      typeof session.token === "string") {
+      return session as RoomResumeSession;
+    }
+  } catch (error) {
+    console.error("Could not read the saved room session.", error);
+  }
+  window.sessionStorage.removeItem(ROOM_SESSION_KEY);
+  return null;
+}
+
+function saveRoomResumeSession(session: RoomResumeSession): void {
+  try {
+    window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify(session));
+  } catch (error) {
+    console.error("Could not save the room reconnect information.", error);
+  }
+}
+
+function clearRoomResumeSession(): void {
+  window.sessionStorage.removeItem(ROOM_SESSION_KEY);
+}
+
+function createResumeToken(): string {
+  const bytes = new Uint8Array(24);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 const DEFAULT_SETTINGS: NewGameSettings = { drawSeconds: 120, maxPlayers: 8, rounds: 3 };
 const REPORT_REASONS: Array<{ value: ReportReason; label: string }> = [
   { value: "inappropriate_name", label: "Inappropriate name" },
@@ -76,6 +121,8 @@ function App() {
   const strokeSequence = useRef(0);
   const [dialog, setDialog] = useState<Dialog>(() =>
     new URLSearchParams(window.location.search).has("room") ? "join" : null);
+  const [selectedGame, setSelectedGame] = useState<GameType>(() =>
+    new URLSearchParams(window.location.search).get("game") === "raja" ? "raja" : "movies");
   const [name, setName] = useState("");
   const [roomCode, setRoomCode] = useState(() => new URLSearchParams(window.location.search).get("room") ?? "");
   const [settings, setSettings] = useState<NewGameSettings>(DEFAULT_SETTINGS);
@@ -102,6 +149,11 @@ function App() {
   const [brushSize, setBrushSize] = useState(5);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [endsAt, setEndsAt] = useState(0);
+  const [myRajaRole, setMyRajaRole] = useState<RajaRole | null>(null);
+  const [chitOpen, setChitOpen] = useState(false);
+  const [chorGuessId, setChorGuessId] = useState("");
+  const [sipahiGuessId, setSipahiGuessId] = useState("");
+  const [rajaFeedback, setRajaFeedback] = useState("");
 
   useEffect(() => {
     if (!transientNotice) return;
@@ -146,6 +198,7 @@ function App() {
     };
     const onKicked = (acknowledge: () => void) => {
       acknowledge();
+      clearRoomResumeSession();
       setJoined(false);
       setJoining(false);
       setJoinPending(false);
@@ -161,6 +214,11 @@ function App() {
       setReportNotices([]);
       setReportTarget(null);
       setKickTarget(null);
+      setMyRajaRole(null);
+      setChitOpen(false);
+      setChorGuessId("");
+      setSipahiGuessId("");
+      setRajaFeedback("");
       setModerationStatus("");
       setHomeNotice("The room leader removed you from the room.");
       setRoomCode("");
@@ -170,6 +228,69 @@ function App() {
     const onWord = (word: string) => setSecret(word);
     const onChoices = (nextChoices: string[]) => setChoices(nextChoices);
     const onChat = (message: ChatMessage) => setChat(current => [...current.slice(-99), message]);
+    const onRajaRole = (role: RajaRole) => {
+      setMyRajaRole(role);
+      setChitOpen(false);
+      setChorGuessId("");
+      setSipahiGuessId("");
+      setRajaFeedback("");
+    };
+    let resumePending = false;
+    const resumeSavedRoom = () => {
+      const savedSession = readRoomResumeSession();
+      if (!savedSession || resumePending) return;
+      resumePending = true;
+      setJoining(true);
+      setDialog(null);
+      setError("");
+      socket.emit("join", {
+        name: savedSession.name,
+        code: savedSession.code,
+        gameType: savedSession.gameType,
+        resumeToken: savedSession.token,
+        resume: true,
+      }, response => {
+        resumePending = false;
+        if (response.error || !response.code || !response.state ||
+          response.state.gameType !== savedSession.gameType) {
+          clearRoomResumeSession();
+          setJoining(false);
+          setJoined(false);
+          setState(null);
+          setPlayerId("");
+          setName(savedSession.name);
+          setRoomCode(savedSession.code);
+          setSelectedGame(savedSession.gameType);
+          setDialog("join");
+          setError(response.error ?? "Could not restore the previous room.");
+          return;
+        }
+        const restoredSession = {
+          ...savedSession,
+          code: response.code,
+          token: response.resumeToken ?? savedSession.token,
+        };
+        saveRoomResumeSession(restoredSession);
+        setJoining(false);
+        setJoined(true);
+        setName(savedSession.name);
+        setRoomCode(response.code);
+        setSelectedGame(response.state.gameType);
+        setPlayerId(response.playerId ?? socket.id ?? "");
+        setDialog(null);
+        setGameResult(null);
+        setError("");
+        setHomeNotice("");
+        setStrokes(response.strokes ?? []);
+        setState(response.state);
+        setSecondsLeft(response.state.ends);
+        setEndsAt(Date.now() + response.state.ends * 1000);
+        const roomUrl = new URL(window.location.href);
+        roomUrl.searchParams.set("room", response.code);
+        roomUrl.searchParams.set("game", response.state.gameType);
+        window.history.replaceState(null, "", `${roomUrl.pathname}${roomUrl.search}`);
+      });
+    };
 
     socket.on("state", onState);
     socket.on("gameOver", onGameOver);
@@ -184,6 +305,14 @@ function App() {
     socket.on("word", onWord);
     socket.on("choices", onChoices);
     socket.on("chat", onChat);
+    socket.on("yourRajaRole", onRajaRole);
+    socket.on("connect", resumeSavedRoom);
+    if (socket.connected) resumeSavedRoom();
+    const reconnectWhenVisible = () => {
+      if (document.visibilityState === "visible" && !socket.connected) socket.connect();
+    };
+    document.addEventListener("visibilitychange", reconnectWhenVisible);
+    window.addEventListener("pageshow", reconnectWhenVisible);
     return () => {
       socket.off("state", onState);
       socket.off("gameOver", onGameOver);
@@ -198,6 +327,10 @@ function App() {
       socket.off("word", onWord);
       socket.off("choices", onChoices);
       socket.off("chat", onChat);
+      socket.off("yourRajaRole", onRajaRole);
+      socket.off("connect", resumeSavedRoom);
+      document.removeEventListener("visibilitychange", reconnectWhenVisible);
+      window.removeEventListener("pageshow", reconnectWhenVisible);
     };
   }, []);
 
@@ -247,40 +380,70 @@ function App() {
   const currentState = state;
   const myPlayer = currentState?.players.find(player => player.id === playerId);
   const isDrawer = currentState?.drawer === playerId && currentState.phase === "draw";
-  const canStart = currentState?.phase === "lobby" &&
+  const canStart = currentState?.gameType === "movies" && currentState.phase === "lobby" &&
     currentState.host === playerId && currentState.players.length >= 2;
+  const canStartRaja = currentState?.gameType === "raja" &&
+    currentState.host === playerId && currentState.players.length === 4 &&
+    (currentState.raja?.phase === "lobby" || currentState.raja?.phase === "finished");
   const guessLocked = !currentState || currentState.phase !== "draw" ||
     currentState.drawer === playerId || Boolean(myPlayer?.guessed);
   const displayedWord = isDrawer ? secret : currentState?.mask ?? "";
+  const drawingPlayerName = currentState?.players.find(player => player.id === currentState.drawer)?.name;
   const leaderName = currentState?.players.find(player => player.id === currentState.host)?.name;
   const winningScore = gameResult?.standings[0]?.score;
   const winningPlayers = gameResult?.standings.filter(player => player.score === winningScore) ?? [];
   const currentJoinRequest = joinRequests[0];
+  const rajaState = currentState?.raja;
+  const rajaPlayers = currentState?.players ?? [];
+  const guessCandidates = rajaPlayers.filter(player =>
+    player.id !== rajaState?.rajaId && player.id !== rajaState?.mantriId);
 
-  function joinGame(code: string | null, newSettings?: NewGameSettings): void {
+  function joinGame(code: string | null, gameType: GameType = selectedGame, newSettings?: NewGameSettings): void {
     if (joining) return;
     setJoining(true);
     setJoinPending(false);
     setError("");
     setHomeNotice("");
+    const resumeToken = createResumeToken();
     if (!socket.connected) socket.connect();
-    socket.emit("join", { name, code, settings: newSettings }, (response: JoinResponse) => {
+    socket.emit("join", { name, code, gameType, settings: newSettings, resumeToken }, (response: JoinResponse) => {
       setJoining(false);
       setJoinPending(false);
       if (response.error || !response.code) {
         setError(response.error ?? "Could not join the room.");
         return;
       }
+      if (response.state?.gameType !== gameType) {
+        socket.disconnect();
+        setError("This room is not the selected game, or your local server is out of date. Restart the server and create a new room.");
+        return;
+      }
       setError("");
-      setPlayerId(socket.id ?? "");
+      setPlayerId(response.playerId ?? socket.id ?? "");
       setJoined(true);
+      setSelectedGame(response.state.gameType);
+      setMyRajaRole(null);
+      setChitOpen(false);
       setHomeNotice("");
       setTransientNotice("");
       setModerationStatus("");
       setJoinRequests([]);
       setReportNotices([]);
+      setChorGuessId("");
+      setSipahiGuessId("");
+      setRajaFeedback("");
       setGameResult(null);
-      window.history.replaceState(null, "", `?room=${encodeURIComponent(response.code)}`);
+      const resumeSession = {
+        code: response.code,
+        name,
+        gameType: response.state.gameType,
+        token: response.resumeToken ?? resumeToken,
+      };
+      saveRoomResumeSession(resumeSession);
+      const roomUrl = new URL(window.location.href);
+      roomUrl.searchParams.set("room", response.code);
+      roomUrl.searchParams.set("game", response.state?.gameType ?? gameType);
+      window.history.replaceState(null, "", `${roomUrl.pathname}${roomUrl.search}`);
       setDialog(null);
       setStrokes(response.strokes ?? []);
       if (response.state) {
@@ -292,6 +455,7 @@ function App() {
   }
 
   function clearRoomState(notice = ""): void {
+    clearRoomResumeSession();
     setJoined(false);
     setDialog(null);
     setState(null);
@@ -307,14 +471,54 @@ function App() {
     setKickTarget(null);
     setTransientNotice("");
     setModerationStatus("");
+    setMyRajaRole(null);
+    setChitOpen(false);
+    setChorGuessId("");
+    setSipahiGuessId("");
+    setRajaFeedback("");
     setHomeNotice(notice);
     setRoomCode("");
     window.history.replaceState(null, "", window.location.pathname);
   }
 
   function exitGame(): void {
-    socket.disconnect();
     clearRoomState();
+    socket.disconnect();
+  }
+
+  function submitRajaGuess(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    if (!chorGuessId || !sipahiGuessId || chorGuessId === sipahiGuessId) {
+      setRajaFeedback("Choose a different player for each role.");
+      return;
+    }
+    socket.emit("submitRajaGuess", chorGuessId, sipahiGuessId, response => {
+      setRajaFeedback(response.error ?? "");
+    });
+  }
+
+  function advanceRajaRound(): void {
+    setRajaFeedback("");
+    socket.emit("nextRajaRound", response => {
+      setRajaFeedback(response.error ?? "");
+    });
+  }
+
+  function startRajaGame(): void {
+    setGameResult(null);
+    setRajaFeedback("");
+    socket.emit("start");
+  }
+
+  function openRajaChit(): void {
+    socket.emit("revealRajaChit", response => {
+      if (response.error) {
+        setRajaFeedback(response.error);
+        return;
+      }
+      if (response.state) setState(response.state);
+      setChitOpen(true);
+    });
   }
 
   function answerJoinRequest(request: JoinRequest, allow: boolean): void {
@@ -369,7 +573,9 @@ function App() {
 
   async function copyInvite(): Promise<void> {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      const inviteUrl = new URL(window.location.href);
+      inviteUrl.searchParams.set("game", currentState?.gameType ?? selectedGame);
+      await navigator.clipboard.writeText(inviteUrl.toString());
       setTransientNotice("Invite link copied.");
     } catch (clipboardError) {
       console.error("Could not copy invite link.", clipboardError);
@@ -441,7 +647,7 @@ function App() {
       <header>
         <div className="brand">
           <h1>Doodlewood</h1>
-          <p>Bollywood movie drawing and guessing game</p>
+          <p>Indian movie and classic party games</p>
         </div>
         <div className="brand-mark" aria-hidden="true">🎬</div>
       </header>
@@ -449,15 +655,43 @@ function App() {
       {!joined ? (
         <>
           <section className="lobby">
-            <h2>Draw a clue. Guess the movie.</h2>
-            <p>Play with friends online and see who knows their films best.</p>
-            <div className="home-actions">
-              <button className="new-game-button" onClick={() => { setError(""); setDialog("new"); }} type="button">
-                Start a new game
-              </button>
-              <button className="join-game-button" onClick={() => { setError(""); setDialog("join"); }} type="button">
-                Join a game
-              </button>
+            <h2>Choose your game</h2>
+            <p>Pick a game and invite your friends to play.</p>
+            <div className="game-select-cards">
+              <article className="game-select-card">
+                <span aria-hidden="true" className="game-select-icon">🎬</span>
+                <h3>Movie Name Guessing</h3>
+                <p>Draw Bollywood movie clues and guess the film.</p>
+                <div className="game-select-actions">
+                  <button className="new-game-button" onClick={() => {
+                    setSelectedGame("movies");
+                    setError("");
+                    setDialog("new");
+                  }} type="button">Create room</button>
+                  <button className="join-game-button" onClick={() => {
+                    setSelectedGame("movies");
+                    setError("");
+                    setDialog("join");
+                  }} type="button">Join room</button>
+                </div>
+              </article>
+              <article className="game-select-card">
+                <span aria-hidden="true" className="game-select-icon">🪷</span>
+                <h3>Raja Mantri Chor Sipahi</h3>
+                <p>Deal the chits, reveal Raja and let Mantri make the call.</p>
+                <div className="game-select-actions">
+                  <button className="new-game-button" onClick={() => {
+                    setSelectedGame("raja");
+                    setError("");
+                    setDialog("new");
+                  }} type="button">Create room</button>
+                  <button className="join-game-button" onClick={() => {
+                    setSelectedGame("raja");
+                    setError("");
+                    setDialog("join");
+                  }} type="button">Join room</button>
+                </div>
+              </article>
             </div>
             {homeNotice && <p className="home-notice" role="status">{homeNotice}</p>}
           </section>
@@ -466,18 +700,163 @@ function App() {
       ) : (
         <section className="game">
           <div className="game-titlebar">
-            <div className="game-title-icon"><Icon name="film" size={25} /></div>
+            <div className="game-title-icon">{currentState?.gameType === "raja" ? "🪷" : <Icon name="film" size={25} />}</div>
             <div className="game-title-copy">
-              <span className="game-eyebrow">FRIENDS' MOVIE NIGHT</span>
-              <h2>Draw it. Guess it.</h2>
+              <span className="game-eyebrow">{currentState?.gameType === "raja" ? "THE CLASSIC CHIT GAME" : "FRIENDS' MOVIE NIGHT"}</span>
+              <h2>{currentState?.gameType === "raja" ? "Raja Mantri Chor Sipahi" : "Draw it. Guess it."}</h2>
             </div>
             <span className="live-badge"><span className="live-dot" />ROOM LIVE</span>
           </div>
+          {currentState?.gameType === "raja" ? (
+            <section aria-label="Raja Mantri Chor Sipahi game" className="raja-panel">
+              <div className="raja-round-heading">
+                <div>
+                  <span className="game-eyebrow">THE PAPER CHITS ARE READY</span>
+                  <h2>Round {rajaState?.round ?? 0} of {currentState.rounds}</h2>
+                </div>
+                <span className="raja-player-count">{currentState.players.length} / 4 players</span>
+              </div>
+              <div className="raja-announcements">
+                <div className="raja-announcement raja-announcement-king">
+                  <span>RAJA</span>
+                  <strong>{rajaPlayers.find(player => player.id === rajaState?.rajaId)?.name ?? "Secret until opened"}</strong>
+                </div>
+                <div className="raja-announcement">
+                  <span>MANTRI</span>
+                  <strong>{rajaPlayers.find(player => player.id === rajaState?.mantriId)?.name ?? "Secret until opened"}</strong>
+                </div>
+              </div>
+
+              {rajaState?.phase === "lobby" && (
+                <div className="raja-waiting">
+                  <p>Four players are needed to deal the chits. Bots won’t fill empty seats.</p>
+                  <button className="new-game-button" disabled={!canStartRaja} onClick={startRajaGame} type="button">
+                    {rajaState.round > 0 ? "Start new match" : "Start the game"}
+                  </button>
+                  {currentState.host !== playerId && currentState.players.length === 4 && (
+                    <p className="raja-player-needed">Waiting for {leaderName ?? "the room leader"} to start the game.</p>
+                  )}
+                  {currentState.players.length < 4 && (
+                    <p className="raja-player-needed" role="status">
+                      Waiting for {4 - currentState.players.length} more {4 - currentState.players.length === 1 ? "player" : "players"}.
+                    </p>
+                  )}
+                  <p className="raja-scoring-note">Raja 1000 · Sipahi 500 · Mantri 800 for both correct · Chor 800 if not caught</p>
+                </div>
+              )}
+
+              {rajaState?.phase === "guessing" && (
+                <div className="chit-table">
+                  <p className="chit-instructions">Open your own chit to see your role. The Raja and Mantri are announced when they open theirs.</p>
+                  {myRajaRole ? (
+                    <button
+                      aria-label={chitOpen ? `Your role is ${myRajaRole}` : "Open your secret role chit"}
+                      className={`role-chit ${chitOpen ? "role-chit-open" : "role-chit-closed"}`}
+                      disabled={chitOpen}
+                      onClick={openRajaChit}
+                      type="button"
+                    >
+                      <span className="chit-brand">SECRET CHIT</span>
+                      {chitOpen ? (
+                        <>
+                          <span className="chit-role-label">YOUR ROLE</span>
+                          <span className="chit-handwriting">{myRajaRole}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="chit-seal">✦</span>
+                          <span className="chit-open-prompt">Tap to unfold</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <div className="role-chit role-chit-closed chit-waiting" role="status">Your chit is being dealt…</div>
+                  )}
+
+                  {myRajaRole === "Mantri" && chitOpen && rajaState.rajaId && rajaState.mantriId ? (
+                    <form className="raja-guess-form" onSubmit={submitRajaGuess}>
+                      <h3>Raja asks: who are Chor and Sipahi?</h3>
+                      <p>Mark both players. Name both correctly to earn 800 points.</p>
+                      <label className="modal-field">
+                        <span>Chor</span>
+                        <select onChange={event => setChorGuessId(event.target.value)} value={chorGuessId}>
+                          <option value="">Choose a player</option>
+                          {guessCandidates.map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="modal-field">
+                        <span>Sipahi</span>
+                        <select onChange={event => setSipahiGuessId(event.target.value)} value={sipahiGuessId}>
+                          <option value="">Choose a different player</option>
+                          {guessCandidates.filter(player => player.id !== chorGuessId)
+                            .map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                        </select>
+                      </label>
+                      <button className="new-game-button" disabled={!chorGuessId || !sipahiGuessId} type="submit">Submit both guesses</button>
+                    </form>
+                  ) : (
+                    <p className="raja-waiting-copy" aria-live="polite">
+                      {myRajaRole === "Mantri"
+                        ? !chitOpen
+                          ? "Open your chit to make your selections."
+                          : "Waiting for the Raja to open their chit."
+                        : "The Mantri is deciding. Keep your role secret!"}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {(rajaState?.phase === "reveal" || rajaState?.phase === "finished") && rajaState.result && (
+                <div className="raja-reveal">
+                  <div className={`raja-verdict ${rajaState.result.correct ? "raja-verdict-correct" : "raja-verdict-wrong"}`}>
+                    <strong>{rajaState.result.correct ? "Both roles identified!" : "The guess was not quite right."}</strong>
+                    <span>{rajaState.result.correct ? "Mantri earns 800 points." : "Mantri earns 0; Chor escapes with 800 points."}</span>
+                  </div>
+                  <p className="raja-guess-summary">
+                    Chor: {rajaPlayers.find(player => player.id === rajaState.result?.chorGuessId)?.name}
+                    {" · "}
+                    Sipahi: {rajaPlayers.find(player => player.id === rajaState.result?.sipahiGuessId)?.name}
+                  </p>
+                  <div className="revealed-chits">
+                    {rajaState.result.roles.map(player => (
+                      <div className="revealed-chit" key={player.playerId}>
+                        <span>{player.name}</span>
+                        <strong className="chit-handwriting">{player.role}</strong>
+                        <small>+{player.role === "Raja" ? 1000
+                          : player.role === "Sipahi" ? 500
+                            : player.role === "Mantri" ? (rajaState.result?.correct ? 800 : 0)
+                              : rajaState.result?.correct ? 0 : 800} pts</small>
+                      </div>
+                    ))}
+                  </div>
+                  {currentState.host === playerId && rajaState.phase === "reveal" && (
+                    <button className="new-game-button" onClick={advanceRajaRound} type="button">
+                      {rajaState.round < currentState.rounds ? "Deal next round" : "See final standings"}
+                    </button>
+                  )}
+                  {rajaState.phase === "finished" && (
+                    <button className="new-game-button" disabled={!canStartRaja} onClick={startRajaGame} type="button">Start a new match</button>
+                  )}
+                </div>
+              )}
+              {rajaFeedback && <p className="error" role="status">{rajaFeedback}</p>}
+            </section>
+          ) : (
           <div className="drawing-panel">
             <div className="canvas-kicker">
               <span>THE SKETCHBOARD</span>
               {currentState?.phase === "draw" && <span className="round-chip">ROUND {currentState.round} / {currentState.rounds}</span>}
             </div>
+            {(currentState?.phase === "pick" || currentState?.phase === "draw") && drawingPlayerName && (
+              <div aria-live="polite" className="drawing-announcement">
+                <span><strong>{drawingPlayerName}</strong> {currentState.phase === "pick" ? "is choosing a film" : "is drawing"}</span>
+                <span aria-hidden="true" className="drawing-wave">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </div>
+            )}
             <div className="canvas-head">
               <div className="status" aria-live="polite">
                 <span className="leader-badge"><Icon name="crown" />Leader: {leaderName ?? "—"}</span>
@@ -532,16 +911,17 @@ function App() {
               </div>
             )}
           </div>
+          )}
 
           <aside className="side-panel">
             <div className="side-heading">
               <span className="side-heading-icon"><Icon name="message" /></span>
-              <div><h2>Room chat</h2><p>Guess the film and cheer each other on</p></div>
+              <div><h2>Room chat</h2><p>{currentState?.gameType === "raja" ? "Cheer on the Mantri and players" : "Guess the film and cheer each other on"}</p></div>
               <span className="live-dot" aria-label="Live" />
             </div>
             <div className="room-actions">
               <button className="invite-button" onClick={() => void copyInvite()} type="button"><Icon name="link" />Copy invite link</button>
-              {currentState?.phase === "lobby" && currentState.host === playerId && (
+              {currentState?.gameType === "movies" && currentState.phase === "lobby" && currentState.host === playerId && (
                 <button className="start-button" disabled={!canStart} onClick={() => socket.emit("start")} type="button">
                   <Icon name="play" />
                   Start game
@@ -550,7 +930,7 @@ function App() {
             </div>
             <div className="room-summary">
               <span><Icon name="users" />{currentState?.players.length ?? 0}/{currentState?.maxPlayers ?? 0}</span>
-              <span><Icon name="clock" />{currentState?.drawSeconds ?? 0}s turns</span>
+              {currentState?.gameType === "movies" && <span><Icon name="clock" />{currentState?.drawSeconds ?? 0}s turns</span>}
               <span><Icon name="film" />{currentState?.rounds ?? 0} rounds</span>
             </div>
             {error && <p className="error invite-feedback" role="status">{error}</p>}
@@ -612,6 +992,7 @@ function App() {
                     {player.id === currentState.host && <small className="player-tag leader-tag"><Icon name="crown" />Leader</small>}
                     {player.id === currentState.drawer && <small className="player-tag drawing-tag">Drawing</small>}
                     {player.guessed && player.id !== currentState.drawer && <small className="player-tag guessed-tag">Guessed</small>}
+                    {!player.connected && <small className="player-tag disconnected-tag">Reconnecting</small>}
                   </span>
                   {player.id !== playerId && (
                     <div className="player-actions">
@@ -640,45 +1021,54 @@ function App() {
         >
           {dialog === "new" && (
             <section aria-labelledby="new-game-title" aria-modal="true" className="modal" role="dialog">
-              <h2 id="new-game-title">Set up your game</h2>
-              <p>Choose the rules, then invite your friends.</p>
+              <h2 id="new-game-title">Create {selectedGame === "raja" ? "Raja Mantri Chor Sipahi" : "Movie Name Guessing"} room</h2>
+              <p>{selectedGame === "raja" ? "Exactly four players are needed. Choose how many rounds to play." : "Choose the rules, then invite your friends."}</p>
               <form onSubmit={event => {
                 event.preventDefault();
-                joinGame(null, settings);
+                joinGame(null, selectedGame, {
+                  ...settings,
+                  maxPlayers: selectedGame === "raja" ? 4 : settings.maxPlayers,
+                });
               }}>
                 <label className="modal-field">
                   <span>Your nickname</span>
                   <input autoComplete="nickname" maxLength={16} onChange={event => setName(event.target.value)} required value={name} />
                 </label>
+                {selectedGame === "movies" ? (
+                  <>
+                    <label className="modal-field">
+                      <span>Time to guess</span>
+                      <select
+                        onChange={event => setSettings(current => ({ ...current, drawSeconds: Number(event.target.value) }))}
+                        value={settings.drawSeconds}
+                      >
+                        {Array.from({ length: 10 }, (_, index) => index + 1).map(minutes => (
+                          <option key={minutes} value={minutes * 60}>
+                            {minutes} {minutes === 1 ? "minute" : "minutes"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="modal-field">
+                      <span>Player limit</span>
+                      <select
+                        onChange={event => setSettings(current => ({ ...current, maxPlayers: Number(event.target.value) }))}
+                        value={settings.maxPlayers}
+                      >
+                        {Array.from({ length: 9 }, (_, index) => index + 2).map(count => (
+                          <option key={count} value={count}>{count} players</option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                ) : (
+                  <p className="four-player-note">Four human players · no bots</p>
+                )}
                 <label className="modal-field">
-                  <span>Time to guess</span>
-                  <select
-                    onChange={event => setSettings(current => ({ ...current, drawSeconds: Number(event.target.value) }))}
-                    value={settings.drawSeconds}
-                  >
-                    {Array.from({ length: 10 }, (_, index) => index + 1).map(minutes => (
-                      <option key={minutes} value={minutes * 60}>
-                        {minutes} {minutes === 1 ? "minute" : "minutes"}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="modal-field">
-                  <span>Player limit</span>
-                  <select
-                    onChange={event => setSettings(current => ({ ...current, maxPlayers: Number(event.target.value) }))}
-                    value={settings.maxPlayers}
-                  >
-                    {Array.from({ length: 9 }, (_, index) => index + 2).map(count => (
-                      <option key={count} value={count}>{count} players</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="modal-field">
-                  <span>Rounds</span>
+                  <span>{selectedGame === "raja" ? "Rounds per match" : "Rounds"}</span>
                   <select onChange={event => setSettings(current => ({ ...current, rounds: Number(event.target.value) }))} value={settings.rounds}>
                     {[1, 2, 3, 4, 5].map(roundCount => (
-                      <option key={roundCount} value={roundCount}>{roundCount} rounds</option>
+                      <option key={roundCount} value={roundCount}>{roundCount} {roundCount === 1 ? "round" : "rounds"}</option>
                     ))}
                   </select>
                 </label>
@@ -686,7 +1076,7 @@ function App() {
                 <div className="modal-actions">
                   <button className="join-game-button" onClick={() => setDialog(null)} type="button">Cancel</button>
                   <button className="new-game-button" disabled={joining} type="submit">
-                    {joining ? "Creating…" : "Create game"}
+                    {joining ? "Creating…" : "Create room"}
                   </button>
                 </div>
               </form>
@@ -695,7 +1085,7 @@ function App() {
 
           {dialog === "join" && (
             <section aria-labelledby="join-game-title" aria-modal="true" className="modal" role="dialog">
-              <h2 id="join-game-title">Join a game</h2>
+              <h2 id="join-game-title">Join {selectedGame === "raja" ? "Raja Mantri Chor Sipahi" : "Movie Name Guessing"}</h2>
               <p>Enter your name and the room code from your friend.</p>
               <form onSubmit={event => { event.preventDefault(); joinGame(roomCode.trim().toUpperCase()); }}>
                 <label className="modal-field">

@@ -1,13 +1,40 @@
 export type Phase = "lobby" | "pick" | "draw" | "break";
+export type GameType = "movies" | "raja";
+export type RajaRole = "Raja" | "Mantri" | "Chor" | "Sipahi";
+export type RajaPhase = "lobby" | "guessing" | "reveal" | "finished";
+
+export interface RajaRoleReveal {
+  playerId: string;
+  name: string;
+  role: RajaRole;
+}
+
+export interface RajaRoundResult {
+  chorGuessId: string;
+  sipahiGuessId: string;
+  correct: boolean;
+  roles: RajaRoleReveal[];
+}
+
+export interface RajaRoomState {
+  phase: RajaPhase;
+  round: number;
+  rajaId?: string;
+  mantriId?: string;
+  result?: RajaRoundResult;
+}
 
 export interface PlayerView {
   id: string;
   name: string;
   score: number;
   guessed: boolean;
+  connected: boolean;
 }
 
 export interface RoomState {
+  gameType: GameType;
+  raja?: RajaRoomState;
   players: PlayerView[];
   host?: string;
   drawer?: string;
@@ -40,6 +67,9 @@ export interface ChatMessage {
 export interface JoinData {
   name: string;
   code: string | null;
+  resumeToken?: string;
+  resume?: boolean;
+  gameType?: GameType;
   settings?: NewGameSettings;
 }
 
@@ -52,6 +82,8 @@ export interface NewGameSettings {
 export interface JoinResponse {
   error?: string;
   code?: string;
+  playerId?: string;
+  resumeToken?: string;
   strokes?: Stroke[];
   state?: RoomState;
 }
@@ -73,6 +105,10 @@ export interface ActionResponse {
   error?: string;
 }
 
+export interface RajaChitResponse extends ActionResponse {
+  state?: RoomState;
+}
+
 export interface ClientToServerEvents {
   join: (data: JoinData, reply: (response: JoinResponse) => void) => void;
   cancelJoin: () => void;
@@ -84,6 +120,9 @@ export interface ClientToServerEvents {
   clear: () => void;
   guess: (text: string) => void;
   sendMessage: (text: string) => void;
+  revealRajaChit: (reply: (response: RajaChitResponse) => void) => void;
+  submitRajaGuess: (chorId: string, sipahiId: string, reply: (response: ActionResponse) => void) => void;
+  nextRajaRound: (reply: (response: ActionResponse) => void) => void;
   kickPlayer: (targetId: string, reply: (response: ActionResponse) => void) => void;
   reportPlayer: (targetId: string, reason: ReportReason, reply: (response: ActionResponse) => void) => void;
 }
@@ -102,4 +141,5 @@ export interface ServerToClientEvents {
   chat: (message: ChatMessage) => void;
   kicked: (acknowledge: () => void) => void;
   playerReport: (report: PlayerReportNotice) => void;
+  yourRajaRole: (role: RajaRole) => void;
 }

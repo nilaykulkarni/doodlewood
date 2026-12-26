@@ -13,7 +13,7 @@
     "build": "tsc -p tsconfig.server.json && tsc -p tsconfig.app.json && vite build",
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.server.json && tsc -p tsconfig.app.json",
-    "test": "npm run build && node --test tests/guess.test.js"
+    "test": "npm run build && node --test tests/guess.test.js tests/raja.test.js"
   },
   "dependencies": {
     "express": "^4.21.2",

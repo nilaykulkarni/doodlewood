@@ -7,11 +7,15 @@ import { Server } from "socket.io";
 import type { Socket } from "socket.io";
 import type {
   ClientToServerEvents,
+  GameType,
   JoinResponse,
   Phase,
   PlayerReportNotice,
   PlayerView,
   NewGameSettings,
+  RajaPhase,
+  RajaRole,
+  RajaRoundResult,
   ReportReason,
   RoomState,
   ServerToClientEvents,
@@ -19,10 +23,14 @@ import type {
 } from "./types.js";
 import { isMovieGuessCorrect, normalizeMovieName } from "./guess.js";
 
-interface Player extends PlayerView {}
+interface Player extends PlayerView {
+  resumeToken: string;
+  reconnectTimer?: NodeJS.Timeout;
+}
 
 interface Room {
   code: string;
+  gameType: GameType;
   players: Player[];
   pendingJoins: Map<string, PendingJoin>;
   reportedPairs: Set<string>;
@@ -34,6 +42,14 @@ interface Room {
   rounds: number;
   drawSeconds: number;
   maxPlayers: number;
+  rajaPhase: RajaPhase;
+  rajaRoles: Map<string, RajaRole>;
+  rajaId?: string;
+  mantriId?: string;
+  rajaRevealed: boolean;
+  mantriRevealed: boolean;
+  rajaResult?: RajaRoundResult;
+  localTestMode: boolean;
   word: string;
   ends: number;
   timer?: NodeJS.Timeout;
@@ -46,6 +62,7 @@ type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 interface PendingJoin {
   id: string;
   name: string;
+  resumeToken: string;
   room: Room;
   socket: GameSocket;
   reply: (response: JoinResponse) => void;
@@ -55,8 +72,15 @@ interface PendingJoin {
 
 const app = express();
 const http = createServer(app);
+const PLAYER_RECONNECT_GRACE_MS = 30 * 60 * 1000;
+const SOCKET_STATE_RECOVERY_MS = 5 * 60 * 1000;
 const io = new Server<ClientToServerEvents, ServerToClientEvents>(http, {
   maxHttpBufferSize: 1e4,
+  pingTimeout: 120_000,
+  connectionStateRecovery: {
+    maxDisconnectionDuration: SOCKET_STATE_RECOVERY_MS,
+    skipMiddlewares: true,
+  },
 });
 const movies = [...new Set(JSON.parse(readFileSync(
   fileURLToPath(new URL("../movies.json", import.meta.url)),
@@ -73,15 +97,41 @@ const rooms = new Map<string, Room>();
 const PICK_SECONDS = 15;
 const JOIN_APPROVAL_TIMEOUT_MS = 60_000;
 const DEFAULT_SETTINGS: NewGameSettings = { drawSeconds: 120, maxPlayers: 8, rounds: 3 };
+const LOCAL_TEST_MOVIES = ["Titanic", "The Lion King", "Jurassic Park"];
 const REPORT_REASONS = new Set<ReportReason>(["inappropriate_name", "harassment", "spam", "other"]);
 const mask = (word: string): string => word.replace(/[a-z0-9]/gi, "_");
+function isLocalhostOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const hostname = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function isLocalhostRequest(origin: string | undefined, host: string | undefined): boolean {
+  return isLocalhostOrigin(origin ?? (host ? `http://${host}` : undefined));
+}
+
 const say = (to: string, text: string, type = ""): void => {
   io.to(to).emit("chat", { text, type });
 };
 
 function snapshot(room: Room): RoomState {
   return {
-    players: room.players.map(({ id, name, score, guessed }) => ({ id, name, score, guessed })),
+    gameType: room.gameType,
+    ...(room.gameType === "raja" ? {
+      raja: {
+        phase: room.rajaPhase,
+        round: room.round,
+        rajaId: room.rajaRevealed ? room.rajaId : undefined,
+        mantriId: room.mantriRevealed ? room.mantriId : undefined,
+        result: room.rajaResult,
+      },
+    } : {}),
+    players: room.players.map(({ id, name, score, guessed, connected }) =>
+      ({ id, name, score, guessed, connected })),
     host: room.players[0]?.id,
     drawer: room.drawer?.id,
     phase: room.phase,
@@ -96,6 +146,14 @@ function snapshot(room: Room): RoomState {
 
 function update(room: Room): void {
   io.to(room.code).emit("state", snapshot(room));
+}
+
+function updateRajaRoom(room: Room): RoomState {
+  const state = snapshot(room);
+  for (const player of room.players) {
+    io.to(player.id).emit("state", state);
+  }
+  return state;
 }
 
 function finishGame(room: Room, reason = "All rounds complete."): void {
@@ -128,10 +186,16 @@ function nextTurn(room: Room): void {
     room.queue = [...room.players];
   }
 
-  const availableMovies = movies.filter(movie => !room.usedMovies.has(movie));
+  let availableMovies = (room.localTestMode ? LOCAL_TEST_MOVIES : movies)
+    .filter(movie => !room.usedMovies.has(movie));
   if (!availableMovies.length) {
-    finishGame(room, "No unused movie titles remain.");
-    return;
+    if (room.localTestMode) {
+      LOCAL_TEST_MOVIES.forEach(movie => room.usedMovies.delete(movie));
+      availableMovies = [...LOCAL_TEST_MOVIES];
+    } else {
+      finishGame(room, "No unused movie titles remain.");
+      return;
+    }
   }
 
   room.drawer = room.queue.shift();
@@ -145,6 +209,38 @@ function nextTurn(room: Room): void {
   timer(room, PICK_SECONDS, () => choose(room, room.choices[0]));
   update(room);
   io.to(room.drawer.id).emit("choices", room.choices);
+}
+
+function startRajaRound(room: Room): void {
+  if (room.players.length !== 4) return;
+  const roles: RajaRole[] = ["Raja", "Mantri", "Chor", "Sipahi"];
+  for (let index = roles.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [roles[index], roles[swapIndex]] = [roles[swapIndex], roles[index]];
+  }
+
+  room.round += 1;
+  room.rajaRoles = new Map(room.players.map((player, index) => [player.id, roles[index]]));
+  room.rajaId = room.players.find(player => room.rajaRoles.get(player.id) === "Raja")?.id;
+  room.mantriId = room.players.find(player => room.rajaRoles.get(player.id) === "Mantri")?.id;
+  room.rajaRevealed = false;
+  room.mantriRevealed = false;
+  room.rajaResult = undefined;
+  room.rajaPhase = "guessing";
+  for (const player of room.players) {
+    const role = room.rajaRoles.get(player.id);
+    if (role) io.to(player.id).emit("yourRajaRole", role);
+  }
+  update(room);
+}
+
+function finishRajaGame(room: Room): void {
+  room.rajaPhase = "finished";
+  const standings = room.players
+    .map(({ name, score }) => ({ name, score }))
+    .sort((a, b) => b.score - a.score);
+  update(room);
+  io.to(room.code).emit("gameOver", { reason: "All rounds complete.", standings });
 }
 
 function choose(room: Room, word: string | undefined): void {
@@ -173,7 +269,44 @@ io.on("connection", (socket: GameSocket) => {
   let me: Player | undefined;
   let pendingJoin: PendingJoin | undefined;
 
-  function admitPlayer(targetRoom: Room, name: string, reply: (response: JoinResponse) => void): void {
+  function sendPrivateState(targetRoom: Room, player: Player): void {
+    if (targetRoom.gameType === "raja" && targetRoom.rajaPhase === "guessing") {
+      const role = targetRoom.rajaRoles.get(player.id);
+      if (role) io.to(player.id).emit("yourRajaRole", role);
+      return;
+    }
+    if (targetRoom.gameType !== "movies" || targetRoom.drawer !== player) return;
+    if (targetRoom.phase === "pick") io.to(player.id).emit("choices", targetRoom.choices);
+    if (targetRoom.phase === "draw") io.to(player.id).emit("word", targetRoom.word);
+  }
+
+  function changePlayerId(targetRoom: Room, player: Player, nextId: string): void {
+    const oldId = player.id;
+    if (oldId === nextId) return;
+    const role = targetRoom.rajaRoles.get(oldId);
+    if (role) {
+      targetRoom.rajaRoles.delete(oldId);
+      targetRoom.rajaRoles.set(nextId, role);
+    }
+    if (targetRoom.rajaId === oldId) targetRoom.rajaId = nextId;
+    if (targetRoom.mantriId === oldId) targetRoom.mantriId = nextId;
+    if (targetRoom.rajaResult) {
+      if (targetRoom.rajaResult.chorGuessId === oldId) targetRoom.rajaResult.chorGuessId = nextId;
+      if (targetRoom.rajaResult.sipahiGuessId === oldId) targetRoom.rajaResult.sipahiGuessId = nextId;
+      for (const reveal of targetRoom.rajaResult.roles) {
+        if (reveal.playerId === oldId) reveal.playerId = nextId;
+      }
+    }
+    player.id = nextId;
+    io.sockets.sockets.get(oldId)?.disconnect(true);
+  }
+
+  function admitPlayer(
+    targetRoom: Room,
+    name: string,
+    resumeToken: string,
+    reply: (response: JoinResponse) => void,
+  ): void {
     room = targetRoom;
     const usedNames = new Set(room.players.map(player => player.name.toLowerCase()));
     let uniqueName = name;
@@ -183,11 +316,17 @@ io.on("connection", (socket: GameSocket) => {
       uniqueName = `${name.slice(0, 16 - ending.length)}${ending}`;
       suffix += 1;
     }
-    me = { id: socket.id, name: uniqueName, score: 0, guessed: false };
+    me = { id: socket.id, name: uniqueName, score: 0, guessed: false, connected: true, resumeToken };
     room.players.push(me);
     if (room.phase !== "lobby") room.queue.push(me);
     socket.join(room.code);
-    reply({ code: room.code, strokes: room.strokes, state: snapshot(room) });
+    reply({
+      code: room.code,
+      playerId: me.id,
+      resumeToken: me.resumeToken,
+      strokes: room.strokes,
+      state: snapshot(room),
+    });
     say(room.code, `${uniqueName} joined.`);
     update(room);
   }
@@ -202,12 +341,113 @@ io.on("connection", (socket: GameSocket) => {
     return true;
   }
 
+  function removePlayerFromRoom(targetRoom: Room, player: Player): void {
+    if (!targetRoom.players.includes(player)) return;
+    clearTimeout(player.reconnectTimer);
+    player.reconnectTimer = undefined;
+    const wasLeader = targetRoom.players[0] === player;
+    targetRoom.players = targetRoom.players.filter(existing => existing !== player);
+    targetRoom.queue = targetRoom.queue.filter(existing => existing !== player);
+    if (!targetRoom.players.length) {
+      clearTimeout(targetRoom.timer);
+      for (const pending of [...targetRoom.pendingJoins.values()]) {
+        pending.resolve(false, "The room ended before your request was approved.");
+      }
+      rooms.delete(targetRoom.code);
+      return;
+    }
+    if (wasLeader) {
+      const nextLeader = targetRoom.players[0];
+      if (nextLeader) {
+        for (const pending of targetRoom.pendingJoins.values()) {
+          io.to(nextLeader.id).emit("joinRequest", {
+            requestId: pending.id,
+            playerName: pending.name,
+          });
+        }
+      }
+    }
+    say(targetRoom.code, `${player.name} left.`);
+    if (targetRoom.gameType === "raja" &&
+      targetRoom.rajaPhase !== "lobby" && targetRoom.rajaPhase !== "finished") {
+      targetRoom.rajaPhase = "lobby";
+      targetRoom.round = 0;
+      targetRoom.rajaRoles.clear();
+      targetRoom.rajaId = undefined;
+      targetRoom.mantriId = undefined;
+      targetRoom.rajaRevealed = false;
+      targetRoom.mantriRevealed = false;
+      targetRoom.rajaResult = undefined;
+      targetRoom.players.forEach(existing => { existing.score = 0; });
+      say(targetRoom.code, "A player left, so the chits have been returned. Four players are needed to start again.");
+    } else if (targetRoom.phase !== "lobby" && targetRoom.players.length < 2) {
+      clearTimeout(targetRoom.timer);
+      targetRoom.phase = "lobby";
+      targetRoom.drawer = undefined;
+      targetRoom.word = "";
+    } else if (targetRoom.phase !== "lobby" && targetRoom.phase !== "break" &&
+      (targetRoom.drawer === player || (targetRoom.phase === "draw" && allGuessed(targetRoom)))) {
+      endTurn(targetRoom);
+      return;
+    }
+    update(targetRoom);
+  }
+
+  if (socket.recovered) {
+    const roomCode = [...socket.rooms].find(code => rooms.has(code));
+    const recoveredRoom = roomCode ? rooms.get(roomCode) : undefined;
+    const recoveredPlayer = recoveredRoom?.players.find(player => player.id === socket.id);
+    if (recoveredRoom && recoveredPlayer) {
+      room = recoveredRoom;
+      me = recoveredPlayer;
+      clearTimeout(me.reconnectTimer);
+      me.reconnectTimer = undefined;
+      me.connected = true;
+      say(room.code, `${me.name} reconnected.`);
+      update(room);
+    }
+  }
+
   socket.on("join", (data, reply) => {
-    if (room || pendingJoin || typeof reply !== "function") return;
+    if (typeof reply !== "function") return;
+    if (room && me) {
+      if (data?.resumeToken !== me.resumeToken) {
+        reply({ error: "This connection is already assigned to a player." });
+        return;
+      }
+      clearTimeout(me.reconnectTimer);
+      me.reconnectTimer = undefined;
+      me.connected = true;
+      sendPrivateState(room, me);
+      update(room);
+      reply({
+        code: room.code,
+        playerId: me.id,
+        resumeToken: me.resumeToken,
+        strokes: room.strokes,
+        state: snapshot(room),
+      });
+      return;
+    }
+    if (pendingJoin) return;
     const rawName = String(data?.name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
     const name = rawName.slice(0, 16) || "Guest";
     const code = String(data?.code ?? "").trim().toUpperCase();
+    const suppliedResumeToken = typeof data?.resumeToken === "string" &&
+      data.resumeToken.length >= 16 && data.resumeToken.length <= 100
+      ? data.resumeToken
+      : undefined;
+    const resumeToken = suppliedResumeToken ?? randomUUID();
     if (!code) {
+      if (data?.resume) {
+        reply({ error: "The previous room session could not be restored." });
+        return;
+      }
+      const gameType = data?.gameType ?? "movies";
+      if (gameType !== "movies" && gameType !== "raja") {
+        reply({ error: "Choose a valid game." });
+        return;
+      }
       const requested = data?.settings;
       const drawSeconds = Number(requested?.drawSeconds ?? DEFAULT_SETTINGS.drawSeconds);
       const maxPlayers = Number(requested?.maxPlayers ?? DEFAULT_SETTINGS.maxPlayers);
@@ -230,6 +470,7 @@ io.on("connection", (socket: GameSocket) => {
       } while (rooms.has(newCode));
       const newRoom: Room = {
         code: newCode,
+        gameType,
         players: [],
         pendingJoins: new Map(),
         reportedPairs: new Set(),
@@ -240,19 +481,61 @@ io.on("connection", (socket: GameSocket) => {
         round: 0,
         rounds,
         drawSeconds,
-        maxPlayers,
+        maxPlayers: gameType === "raja" ? 4 : maxPlayers,
+        rajaPhase: "lobby",
+        rajaRoles: new Map(),
+        rajaRevealed: false,
+        mantriRevealed: false,
+        localTestMode: gameType === "movies" && isLocalhostRequest(
+          socket.handshake.headers.origin,
+          socket.handshake.headers.host,
+        ),
         word: "",
         ends: 0,
         choices: [],
       };
       rooms.set(newCode, newRoom);
-      admitPlayer(newRoom, name, reply);
+      admitPlayer(newRoom, name, resumeToken, reply);
       return;
     }
 
     const requestedRoom = rooms.get(code);
     if (!requestedRoom) {
       reply({ error: "That room has ended. Remove the code from the link to make a new one." });
+      return;
+    }
+    if (data?.gameType && data.gameType !== requestedRoom.gameType) {
+      reply({ error: "That room is for a different game." });
+      return;
+    }
+    if (data?.resume) {
+      if (!suppliedResumeToken) {
+        reply({ error: "The room reconnect information is invalid. Please rejoin the room." });
+        return;
+      }
+      const resumedPlayer = requestedRoom.players.find(player =>
+        player.resumeToken === suppliedResumeToken);
+      if (!resumedPlayer) {
+        reply({ error: "The reconnect window expired. Please rejoin the room." });
+        return;
+      }
+      clearTimeout(resumedPlayer.reconnectTimer);
+      resumedPlayer.reconnectTimer = undefined;
+      changePlayerId(requestedRoom, resumedPlayer, socket.id);
+      room = requestedRoom;
+      me = resumedPlayer;
+      me.connected = true;
+      socket.join(room.code);
+      say(room.code, `${me.name} reconnected.`);
+      update(room);
+      sendPrivateState(room, me);
+      reply({
+        code: room.code,
+        playerId: me.id,
+        resumeToken: me.resumeToken,
+        strokes: room.strokes,
+        state: snapshot(room),
+      });
       return;
     }
     if (requestedRoom.players.length + requestedRoom.pendingJoins.size >= requestedRoom.maxPlayers) {
@@ -269,6 +552,7 @@ io.on("connection", (socket: GameSocket) => {
     const pending: PendingJoin = {
       id: randomUUID(),
       name,
+      resumeToken,
       room: requestedRoom,
       socket,
       reply,
@@ -288,7 +572,7 @@ io.on("connection", (socket: GameSocket) => {
         reply({ error: "This room is full." });
         return;
       }
-      admitPlayer(requestedRoom, name, reply);
+      admitPlayer(requestedRoom, name, resumeToken, reply);
     };
     pendingJoin = pending;
     requestedRoom.pendingJoins.set(pending.id, pending);
@@ -311,12 +595,122 @@ io.on("connection", (socket: GameSocket) => {
   });
 
   socket.on("start", () => {
-    if (!room || !me || room.phase !== "lobby" || room.players[0] !== me || room.players.length < 2) return;
+    if (!room || !me || room.phase !== "lobby" || room.players[0] !== me) return;
+    if (room.gameType === "raja") {
+      if (room.players.length !== 4 ||
+        (room.rajaPhase !== "lobby" && room.rajaPhase !== "finished")) return;
+      room.players.forEach(player => { player.score = 0; });
+      room.round = 0;
+      startRajaRound(room);
+      return;
+    }
+    if (room.players.length < 2) return;
     room.players.forEach(player => { player.score = 0; });
     room.round = 0;
     room.queue = [];
     room.usedMovies.clear();
     nextTurn(room);
+  });
+
+  socket.on("revealRajaChit", reply => {
+    if (typeof reply !== "function") return;
+    if (!room || room.gameType !== "raja" || !me || room.rajaPhase !== "guessing") {
+      reply({ error: "There is no active Raja chit to open." });
+      return;
+    }
+    const role = room.rajaRoles.get(me.id);
+    if (!role) {
+      reply({ error: "Your role chit is not available." });
+      return;
+    }
+    if (role === "Raja" && !room.rajaRevealed) {
+      room.rajaRevealed = true;
+    } else if (role === "Mantri" && !room.mantriRevealed) {
+      room.mantriRevealed = true;
+    }
+    const state = updateRajaRoom(room);
+    reply({ state });
+  });
+
+  socket.on("submitRajaGuess", (chorId, sipahiId, reply) => {
+    if (typeof reply !== "function") return;
+    if (!room || room.gameType !== "raja" || !me || room.rajaPhase !== "guessing" ||
+      room.rajaRoles.get(me.id) !== "Mantri") {
+      reply({ error: "Only the Mantri can submit the role guesses." });
+      return;
+    }
+    if (!room.rajaRevealed || !room.mantriRevealed) {
+      reply({ error: "The Raja and Mantri must open their chits before the guess." });
+      return;
+    }
+    const currentRoom = room;
+    const chor = currentRoom.players.find(player => player.id === chorId);
+    const sipahi = currentRoom.players.find(player => player.id === sipahiId);
+    if (!chor || !sipahi || chor === sipahi || chor === me || sipahi === me ||
+      chor.id === currentRoom.rajaId || sipahi.id === currentRoom.rajaId) {
+      reply({ error: "Choose different players for Chor and Sipahi." });
+      return;
+    }
+
+    const correct = currentRoom.rajaRoles.get(chor.id) === "Chor" &&
+      currentRoom.rajaRoles.get(sipahi.id) === "Sipahi";
+    const roleReveals = [];
+    for (const player of currentRoom.players) {
+      const role = currentRoom.rajaRoles.get(player.id);
+      if (!role) {
+        reply({ error: "The dealt roles could not be verified. Please start the round again." });
+        return;
+      }
+      roleReveals.push({ playerId: player.id, name: player.name, role });
+    }
+
+    currentRoom.players.forEach(player => {
+      switch (currentRoom.rajaRoles.get(player.id)) {
+        case "Raja":
+          player.score += 1000;
+          break;
+        case "Mantri":
+          if (correct) player.score += 800;
+          break;
+        case "Chor":
+          if (!correct) player.score += 800;
+          break;
+        case "Sipahi":
+          player.score += 500;
+          break;
+      }
+    });
+
+    currentRoom.rajaResult = {
+      chorGuessId: chor.id,
+      sipahiGuessId: sipahi.id,
+      correct,
+      roles: roleReveals,
+    };
+    currentRoom.rajaPhase = "reveal";
+    reply({});
+    update(currentRoom);
+  });
+
+  socket.on("nextRajaRound", reply => {
+    if (typeof reply !== "function") return;
+    if (!room || room.gameType !== "raja" || !me || room.players[0] !== me ||
+      room.rajaPhase !== "reveal") {
+      reply({ error: "Only the room leader can advance after a revealed round." });
+      return;
+    }
+    const currentRoom = room;
+    if (currentRoom.round >= currentRoom.rounds) {
+      finishRajaGame(currentRoom);
+      reply({});
+      return;
+    }
+    if (currentRoom.players.length !== 4) {
+      reply({ error: "Four players are required to deal the next round." });
+      return;
+    }
+    startRajaRound(currentRoom);
+    reply({});
   });
 
   socket.on("choose", index => {
@@ -443,42 +837,24 @@ io.on("connection", (socket: GameSocket) => {
     say(room.code, `${me.name}: ${text}`);
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", reason => {
     if (pendingJoin) removePendingJoin(pendingJoin);
-    if (!room || !me) return;
-    const wasLeader = room.players[0] === me;
-    room.players = room.players.filter(player => player !== me);
-    room.queue = room.queue.filter(player => player !== me);
-    if (!room.players.length) {
-      clearTimeout(room.timer);
-      for (const pending of [...room.pendingJoins.values()]) {
-        pending.resolve(false, "The room ended before your request was approved.");
-      }
-      rooms.delete(room.code);
+    if (!room || !me || me.id !== socket.id || !room.players.includes(me)) return;
+    if (reason === "client namespace disconnect" || reason === "server namespace disconnect") {
+      removePlayerFromRoom(room, me);
       return;
     }
-    if (wasLeader) {
-      const nextLeader = room.players[0];
-      if (nextLeader) {
-        for (const pending of room.pendingJoins.values()) {
-          io.to(nextLeader.id).emit("joinRequest", {
-            requestId: pending.id,
-            playerName: pending.name,
-          });
-        }
-      }
-    }
-    say(room.code, `${me.name} left.`);
-    if (room.phase !== "lobby" && room.players.length < 2) {
-      clearTimeout(room.timer);
-      room.phase = "lobby";
-      room.drawer = undefined;
-      room.word = "";
-    } else if (room.phase !== "lobby" && room.phase !== "break" &&
-      (room.drawer === me || (room.phase === "draw" && allGuessed(room)))) {
-      endTurn(room);
-      return;
-    }
+    const disconnectedRoom = room;
+    const disconnectedPlayer = me;
+    disconnectedPlayer.connected = false;
+    clearTimeout(disconnectedPlayer.reconnectTimer);
+    disconnectedPlayer.reconnectTimer = setTimeout(
+      () => removePlayerFromRoom(disconnectedRoom, disconnectedPlayer),
+      PLAYER_RECONNECT_GRACE_MS,
+    );
+    disconnectedPlayer.reconnectTimer.unref();
+    say(disconnectedRoom.code,
+      `${disconnectedPlayer.name} lost connection. Holding their seat for ${PLAYER_RECONNECT_GRACE_MS / 60_000} minutes.`);
     update(room);
   });
 });
